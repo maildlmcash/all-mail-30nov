@@ -54,6 +54,16 @@ const P: [string, string, Mood, string, string, string, string, string, string, 
   ['peacock', 'Peacock', 'festive', '#0F766E', '#1D4ED8', '#D97706', '#FFFFFF', '#ECFDF8', '#0B1F22', '#4F6468'],
   ['henna', 'Henna', 'festive', '#9A3412', '#7C2D12', '#65A30D', '#FFFAF3', '#F8EBDD', '#2A1408', '#705A4A'],
   ['marigold', 'Marigold', 'festive', '#B45309', '#92400E', '#7C3AED', '#FFFCF5', '#FEF3DC', '#2A1D05', '#6F6045'],
+  // Quiet palettes for professional services (added with the designer catalog).
+  ['graphite', 'Graphite', 'minimal', '#1F2937', '#374151', '#F59E0B', '#FFFFFF', '#F3F4F6', '#111827', '#4B5563'],
+  ['stone', 'Stone', 'minimal', '#44403C', '#292524', '#C2410C', '#FFFFFF', '#F5F5F4', '#1C1917', '#57534E'],
+  ['paper', 'Paper', 'minimal', '#1D3557', '#457B9D', '#E63946', '#FFFDF8', '#F3F0E8', '#1B1B1B', '#555555'],
+  ['steel', 'Steel', 'minimal', '#334E68', '#243B53', '#0E9F9A', '#FFFFFF', '#F0F4F8', '#102A43', '#486581'],
+  ['teal', 'Teal', 'light', '#0F766E', '#115E59', '#F59E0B', '#FFFFFF', '#F0FDFA', '#0F172A', '#475569'],
+  ['navy', 'Navy', 'light', '#1E3A5F', '#0F2742', '#D4A017', '#FFFFFF', '#F2F6FA', '#0B1726', '#4A5868'],
+  ['plum', 'Plum', 'light', '#86198F', '#701A75', '#F59E0B', '#FFFFFF', '#FDF4FF', '#1F1022', '#5E4E63'],
+  ['ivory', 'Ivory', 'luxury', '#14532D', '#1F3D2B', '#A67C3D', '#FFFEF9', '#F5F1E6', '#1A1F1A', '#5F655C'],
+  ['wine', 'Wine', 'luxury', '#7F1D1D', '#450A0A', '#B8935A', '#FFFCFA', '#F7EDEA', '#230B0B', '#6B5555'],
 ];
 export const PALETTES: Palette[] = P.map(([id, name, mood, primary, secondary, accent, bg, surface, text, muted]) => ({ id, name, mood, colors: { primary, secondary, accent, bg, surface, text, muted } }));
 

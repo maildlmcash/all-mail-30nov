@@ -13,19 +13,22 @@ interface Props {
   device: 'desktop' | 'tablet' | 'mobile';
   onSelect: (id: string | null) => void;
   onText: (blockId: string, path: string, text: string) => void;
+  /** Drag on the canvas: move a block to position `to` (index in the list before moving, like the layers panel). */
+  onMove?: (blockId: string, to: number) => void;
   onKey: (e: KeyboardEvent) => void;
   apiRef: { current: CanvasApi | null };
 }
 
 const MULTILINE = new Set(['textarea', 'richtext']);
 
-export function Canvas({ doc, page, sel, device, onSelect, onText, onKey, apiRef }: Props) {
+export function Canvas({ doc, page, sel, device, onSelect, onText, onKey, onMove, apiRef }: Props) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [srcDoc, setSrcDoc] = useState(() => renderPage(doc, page, { mode: 'preview' }));
   const [ready, setReady] = useState(false);
   const editing = useRef<{ el: HTMLElement; bid: string; path: string; before: string } | null>(null);
-  const latest = useRef({ doc, page, sel, onSelect, onText, onKey });
-  latest.current = { doc, page, sel, onSelect, onText, onKey };
+  const latest = useRef({ doc, page, sel, onSelect, onText, onKey, onMove });
+  latest.current = { doc, page, sel, onSelect, onText, onKey, onMove };
+  const placeHandle = useRef<() => void>(() => undefined);
 
   // A different page gets a fresh document.
   useEffect(() => {
@@ -36,10 +39,12 @@ export function Canvas({ doc, page, sel, device, onSelect, onText, onKey, apiRef
   const applySel = (d: Document, scroll = false) => {
     d.querySelectorAll('.aiw-sel').forEach((n) => n.classList.remove('aiw-sel'));
     const s = latest.current.sel;
-    if (!s) return;
-    const el = d.querySelector(`[data-bid="${CSS.escape(s)}"]`);
-    el?.classList.add('aiw-sel');
-    if (scroll && el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    if (s) {
+      const el = d.querySelector(`[data-bid="${CSS.escape(s)}"]`);
+      el?.classList.add('aiw-sel');
+      if (scroll && el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+    placeHandle.current();
   };
 
   // Patch the live document on every change (skipped while someone is typing inside it).
@@ -57,6 +62,7 @@ export function Canvas({ doc, page, sel, device, onSelect, onText, onKey, apiRef
     const root = d.getElementById('aiw-root');
     if (root && root.innerHTML !== parts.body) root.innerHTML = parts.body;
     applySel(d);
+    requestAnimationFrame(() => placeHandle.current());
   }, [doc, page, ready]);
 
   useEffect(() => {
@@ -95,6 +101,11 @@ export function Canvas({ doc, page, sel, device, onSelect, onText, onKey, apiRef
       (e) => {
         const t = e.target as Element;
         if (editing.current?.el.contains(t)) return;
+        // The move handle keeps the section selected.
+        if (t.closest('.aiw-drag')) {
+          e.preventDefault();
+          return;
+        }
         // Links, buttons and labels never navigate inside the editor.
         if (t.closest('a,button,label,summary,input,select,textarea')) e.preventDefault();
         const b = blockEl(t);
@@ -151,14 +162,125 @@ export function Canvas({ doc, page, sel, device, onSelect, onText, onKey, apiRef
     d.addEventListener('keydown', (e) => {
       if (!editing.current) latest.current.onKey(e);
     });
+
+    // ---- drag a section to a new place, right on the page
+    const handle = d.createElement('button');
+    handle.type = 'button';
+    handle.className = 'aiw-drag';
+    handle.setAttribute('aria-label', 'Drag to move this section');
+    handle.textContent = '⠿ Move';
+    const line = d.createElement('div');
+    line.className = 'aiw-drop';
+    d.body.append(handle, line);
+    const blockEls = () => latest.current.page.blocks.map((b) => d.querySelector(`#aiw-root [data-bid="${CSS.escape(b.id)}"]`) as HTMLElement | null);
+    placeHandle.current = () => {
+      const id = latest.current.sel;
+      const el = id ? (d.querySelector(`#aiw-root [data-bid="${CSS.escape(id)}"]`) as HTMLElement | null) : null;
+      if (!el || !latest.current.onMove || latest.current.page.blocks.length < 2 || editing.current) {
+        handle.style.display = 'none';
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      // Stay inside the visible part of the section while it is scrolled.
+      const y = Math.min(Math.max(r.top, 0), r.bottom - 44);
+      handle.style.display = 'block';
+      handle.style.top = `${Math.max(0, y + d.defaultView!.scrollY + 8)}px`;
+      handle.style.left = `${Math.max(4, r.left + 8)}px`;
+    };
+    let drag: { id: string; from: number; to: number } | null = null;
+    let scrollTimer = 0;
+    const targetAt = (y: number) => {
+      const els = blockEls();
+      for (let i = 0; i < els.length; i++) {
+        const r = els[i]?.getBoundingClientRect();
+        if (r && y < r.top + r.height / 2) return i;
+      }
+      return els.length;
+    };
+    const showLine = (to: number) => {
+      const els = blockEls();
+      const ref = els[Math.min(to, els.length - 1)];
+      if (!ref) return;
+      const r = ref.getBoundingClientRect();
+      const y = (to >= els.length ? r.bottom : r.top) + d.defaultView!.scrollY;
+      line.style.display = 'block';
+      line.style.top = `${y - 2}px`;
+    };
+    handle.addEventListener('pointerdown', (e) => {
+      const id = latest.current.sel;
+      if (!id) return;
+      e.preventDefault();
+      handle.setPointerCapture(e.pointerId);
+      const from = latest.current.page.blocks.findIndex((b) => b.id === id);
+      drag = { id, from, to: from };
+      d.documentElement.classList.add('aiw-dragging');
+    });
+    let lastY = 0;
+    handle.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      lastY = e.clientY;
+      drag.to = targetAt(e.clientY);
+      showLine(drag.to);
+      // Scroll the page while dragging near its top or bottom edge. The timer runs in the dashboard:
+      // the preview frame is not allowed to run scripts, so its own timers would never fire.
+      const win = d.defaultView!;
+      window.clearInterval(scrollTimer);
+      const edge = 60;
+      const dir = e.clientY < edge ? -1 : e.clientY > win.innerHeight - edge ? 1 : 0;
+      if (dir)
+        scrollTimer = window.setInterval(() => {
+          win.scrollBy({ top: dir * 18, behavior: 'instant' });
+          if (drag) {
+            drag.to = targetAt(lastY);
+            showLine(drag.to);
+          }
+        }, 16);
+    });
+    const end = (commit: boolean) => {
+      window.clearInterval(scrollTimer);
+      line.style.display = 'none';
+      d.documentElement.classList.remove('aiw-dragging');
+      const g = drag;
+      drag = null;
+      if (commit && g && g.to !== g.from && g.to !== g.from + 1) latest.current.onMove?.(g.id, g.to);
+      placeHandle.current();
+    };
+    handle.addEventListener('pointerup', () => end(true));
+    handle.addEventListener('pointercancel', () => end(false));
+    handle.addEventListener('keydown', (e) => {
+      // Keyboard alternative: arrow keys move the section one place.
+      const id = latest.current.sel;
+      if (!id || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const i = latest.current.page.blocks.findIndex((b) => b.id === id);
+      const to = e.key === 'ArrowUp' ? i - 1 : i + 2;
+      if (to >= 0 && to <= latest.current.page.blocks.length) latest.current.onMove?.(id, to);
+    });
+    // Listen on the document, not the frame's window: the frame may not run scripts, and handlers
+    // on its window are blocked. Scroll events reach the document; size changes come from an observer.
+    d.addEventListener('scroll', () => placeHandle.current(), { passive: true });
+    new ResizeObserver(() => placeHandle.current()).observe(d.documentElement);
     setReady(true);
     applySel(d);
   };
 
+  // Desktop shows the real desktop layout: below 1100px of canvas the page is laid out at 1100px and scaled to fit.
+  const box = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([e]) => setSize({ w: e.contentRect.width, h: e.contentRect.height }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const vw = device === 'desktop' && size.w > 0 && size.w < 1100 ? 1100 : 0;
+  const scale = vw ? size.w / vw : 1;
   const empty = page.blocks.length === 0;
   return (
-    <div className={`ed-device ${device}`}>
-      <iframe ref={frame} title={`Editing ${page.title}`} sandbox="allow-same-origin" srcDoc={srcDoc} onLoad={onLoad} />
+    <div className={`ed-device ${device}`} ref={box}>
+      <iframe ref={frame} title={`Editing ${page.title}`} sandbox="allow-same-origin" srcDoc={srcDoc} onLoad={onLoad} style={vw ? { width: vw, height: size.h / scale, transform: `scale(${scale})`, transformOrigin: '0 0' } : undefined} />
       {empty && (
         <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', pointerEvents: 'none', color: '#5d6677', textAlign: 'center', padding: '2rem' }}>
           <div>

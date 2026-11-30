@@ -65,6 +65,7 @@ export interface User {
   id: string; tenant_id: string; email: string; name: string; role: 'super_admin' | 'admin' | 'distributor' | 'user'; status: string;
   plan_id: string | null; plan_expires_at: string | null; totp_enabled: number; totp_secret_enc: string | null; totp_last_step: number;
   backup_codes: string; failed_logins: number; locked_until: string | null; password_hash: string; created_at: string; last_login_at: string | null;
+  notify?: string;
 }
 export interface Auth { user: User; sessionId: string; csrf: string; mfaPending: boolean }
 
@@ -135,7 +136,7 @@ export const isAdmin = (u: Pick<User, 'role'>) => u.role === 'super_admin' || u.
 
 export const publicUser = (u: User) => ({
   id: u.id, email: u.email, name: u.name, role: u.role, status: u.status, tenantId: u.tenant_id, planId: u.plan_id, planExpiresAt: u.plan_expires_at,
-  twoFactor: !!u.totp_enabled, createdAt: u.created_at, lastLoginAt: u.last_login_at,
+  twoFactor: !!u.totp_enabled, createdAt: u.created_at, lastLoginAt: u.last_login_at, notifyLeads: json<any>(u.notify, {}).leads !== false,
 });
 
 // ---------------------------------------------------------------- plans & limits

@@ -5,17 +5,18 @@ import { z } from 'zod';
 import {
   appleAppSiteAssociation, assetLinks, esc, iconSvg, normTheme, offlineHtml, pwaManifest, renderRobots, renderSitemap, serviceWorkerJs,
 } from '@aiw/renderer';
-import { COUNTS, FONTS, HEROES, INDUSTRIES, listTemplates, MOODS, PALETTES, recommend, STYLES, TOTAL_TEMPLATES } from '@aiw/templates';
+import { ARCHETYPES, CATALOG_TOTAL, COUNTS, FONTS, INDUSTRIES, listCatalog, MOODS, PALETTES, PER_INDUSTRY, STYLES, TOTAL_TEMPLATES } from '@aiw/templates';
 import { config } from '../config.ts';
 import type { DB } from '../db/index.ts';
 import { json, now } from '../db/index.ts';
-import { brandingFor, getSetting, hostMap, hostOf, ipOf, parse } from '../core.ts';
+import { brandingFor, getSetting, hostMap, hostOf, ipOf, parse, type User } from '../core.ts';
 import { checkToken, ipHash, rid, signToken } from '../security/crypto.ts';
 import { countView, flushViews, loadLiveSite, renderLive, simplePage, type LiveSite } from '../services/publish.ts';
 import { waitUntil } from '@vercel/functions';
 import { createOrder, getGatewayConfig, markPaid, pickGateway, startCheckout, upiLink, verifyReturn, verifyWebhook, type GatewayId, type OrderRow } from '../services/payments.ts';
 import { serveMedia } from '../services/media.ts';
 import { emit } from '../services/webhooks.ts';
+import { inBackground, mailHtml, sendMail } from '../services/email.ts';
 import { pluginSecret } from './sites.ts';
 
 const P = (req: any) => req.params as Record<string, string>;
@@ -31,22 +32,24 @@ export default async function publicRoutes(app: FastifyInstance, db: DB) {
   // ================================================================ template catalogue (dashboard + API)
   app.get('/api/templates/meta', async () => ({
     aiAvailable: !!(await getSetting<any>(db, 'ai', {})).keyEnc,
+    catalog: CATALOG_TOTAL,
+    perIndustry: PER_INDUSTRY,
     total: TOTAL_TEMPLATES,
     counts: COUNTS,
     industries: INDUSTRIES.map((i) => ({ id: i.id, name: i.name, emoji: i.emoji, group: i.group })),
+    layouts: ARCHETYPES.map((a) => ({ id: a.id, name: a.name, summary: a.summary, needsBooking: !!a.needsBooking })),
     palettes: PALETTES,
     fonts: FONTS,
     styles: STYLES.map((s) => ({ id: s.id, name: s.name })),
-    heroes: HEROES,
     moods: MOODS,
   }));
   app.get('/api/templates', async (req) => {
-    const q = parse(z.object({ industry: z.string().max(40).optional(), mood: z.string().max(20).optional(), fontKind: z.string().max(20).optional(), style: z.string().max(20).optional(), hero: z.string().max(20).optional(), page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(60).default(24), seed: z.string().max(40).optional() }), req.query);
-    return listTemplates(q);
+    const q = parse(z.object({ industry: z.string().max(40).optional(), layout: z.string().max(20).optional(), mood: z.string().max(20).optional(), q: z.string().max(60).optional(), page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(60).default(24) }), req.query);
+    return listCatalog({ industry: q.industry, archetype: q.layout, mood: q.mood, q: q.q, page: q.page, pageSize: q.pageSize });
   });
   app.get('/api/templates/recommend', async (req) => {
-    const q = parse(z.object({ industry: z.string().max(40), count: z.coerce.number().int().min(1).max(24).default(8), seed: z.string().max(40).default('') }), req.query);
-    return { items: recommend(q.industry, q.count, q.seed) };
+    const q = parse(z.object({ industry: z.string().max(40), count: z.coerce.number().int().min(1).max(24).default(8) }), req.query);
+    return { items: listCatalog({ industry: q.industry, pageSize: q.count }).items };
   });
 
   // ================================================================ Caddy on-demand TLS: certificates only for verified domains
@@ -125,8 +128,9 @@ export default async function publicRoutes(app: FastifyInstance, db: DB) {
     if (base && rawPath.startsWith(base + '/')) rawPath = rawPath.slice(base.length);
     const pagePath = /^\/[a-z0-9-]{0,60}$/.test(rawPath) ? rawPath : '/';
     const back = (ok: boolean) => reply.redirect(`${base}${pagePath}?${ok ? 'sent' : 'error'}=${encodeURIComponent(blockId)}#${encodeURIComponent(blockId)}`, 303);
-    const block = s.doc.pages.flatMap((p) => p.blocks).find((x) => x.id === blockId && (x.type === 'contact' || x.type === 'newsletter'));
+    const block = s.doc.pages.flatMap((p) => p.blocks).find((x) => x.id === blockId && (['contact', 'newsletter', 'booking'].includes(x.type) || (x.type === 'hero' && x.props?.variant === 'booking')));
     if (!block) return reply.code(400).type('text/plain').send('Unknown form');
+    const kind = block.type === 'newsletter' ? 'newsletter' : block.type === 'contact' ? 'contact' : 'booking';
     // Bots: pretend success, store nothing.
     if (str('website', 200) || !checkToken(str('_t', 80), s.row.id, 'form', 2000, 24 * 3600_000)) return back(true);
     if (s.turnstileKey) {
@@ -139,11 +143,30 @@ export default async function publicRoutes(app: FastifyInstance, db: DB) {
       }
     }
     const email = str('email', 160);
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return back(false);
-    const data = block.type === 'newsletter' ? { email } : { name: str('name', 120), email, phone: str('phone', 30), message: str('message', 4000) };
+    const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+    const phone = str('phone', 30);
+    const phoneOk = /^[+0-9 ()-]{8,30}$/.test(phone) && phone.replace(/\D/g, '').length >= 8;
+    let data: Record<string, string>;
+    if (kind === 'newsletter') {
+      if (!emailOk) return back(false);
+      data = { email };
+    } else if (kind === 'contact') {
+      // Phone-first businesses: a phone number or an email is enough, plus a message.
+      const message = str('message', 4000);
+      if ((!emailOk && !phoneOk) || (email && !emailOk) || (phone && !phoneOk) || !message) return back(false);
+      data = { name: str('name', 120), email: emailOk ? email : '', phone, message };
+    } else {
+      const name = str('name', 120), date = str('date', 10), time = str('time', 20);
+      const day = Date.parse(date + 'T00:00:00Z');
+      const today = Date.parse(new Date().toISOString().slice(0, 10) + 'T00:00:00Z');
+      const dateOk = /^\d{4}-\d{2}-\d{2}$/.test(date) && day >= today - 86_400_000 && day <= today + 400 * 86_400_000;
+      if (!name || !phoneOk || (email && !emailOk) || !dateOk || !time) return back(false);
+      data = { type: 'booking', name, phone, email: emailOk ? email : '', service: str('service', 120), date, time, message: str('message', 2000) };
+    }
     const id = rid('lead');
     await db.run('INSERT INTO form_submissions (id, site_id, block_id, page, data, ip_hash, created_at) VALUES (?,?,?,?,?,?,?)', [id, s.row.id, blockId, pagePath, JSON.stringify(data), ipHash(ipOf(req)), now()]);
-    emit(db, s.owner, 'form.submitted', { id, siteId: s.row.id, site: s.row.name, page: pagePath, form: block.type, data });
+    emit(db, s.owner, 'form.submitted', { id, siteId: s.row.id, site: s.row.name, page: pagePath, form: kind, data });
+    inBackground(leadAlert(db, s, kind, data, pagePath));
     return back(true);
   });
 
@@ -222,8 +245,8 @@ export default async function publicRoutes(app: FastifyInstance, db: DB) {
     const s = await live(req, reply);
     if (!s) return;
     const url = new URL(req.url.replace(/^\/__site/, '') || '/', 'http://x');
-    const sent = url.searchParams.get('sent') ?? undefined;
-    const r = renderLive(s, url.pathname, sent && /^[A-Za-z0-9_-]{1,40}$/.test(sent) ? sent : undefined, hostOf(req).base ?? '');
+    const okId = (v: string | null) => (v && /^[A-Za-z0-9_-]{1,40}$/.test(v) ? v : undefined);
+    const r = renderLive(s, url.pathname, okId(url.searchParams.get('sent')), hostOf(req).base ?? '', okId(url.searchParams.get('error')));
     if (r.status === 200) {
       countView(s.row.id, url.pathname, String(req.headers['user-agent'] ?? ''));
       // Serverless instances may freeze right after the response, so write the count now (after responding).
@@ -276,5 +299,42 @@ export default async function publicRoutes(app: FastifyInstance, db: DB) {
     const o = await db.get<OrderRow>('SELECT * FROM orders WHERE id = ? AND gateway = ? AND gateway_owner = ?', [ev.orderId, gw, `${ownerKind}:${ownerId}`]);
     if (o) await markPaid(db, o.id, ev.paymentId, 'webhook');
     return { received: true };
+  });
+}
+
+const prettyDate = (d: string) => {
+  const t = Date.parse(d + 'T00:00:00Z');
+  return Number.isFinite(t) ? new Date(t).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : d;
+};
+
+/** Emails the site owner about a new message, booking or subscriber (unless they switched alerts off). */
+async function leadAlert(db: DB, s: LiveSite, kind: string, data: Record<string, string>, page: string) {
+  const owner = await db.get<User>('SELECT * FROM users WHERE id = ?', [s.row.owner_id]);
+  if (!owner || owner.status !== 'active' || json<any>(owner.notify, {}).leads === false) return;
+  const brand = (await brandingFor(db, owner.tenant_id)).name;
+  const panel = await db.get<{ hostname: string }>("SELECT hostname FROM domains WHERE kind = 'panel' AND tenant_id = ? AND status = 'active'", [owner.tenant_id]);
+  const base = panel ? `${config.https ? 'https' : 'http'}://${panel.hostname}` : config.appUrl.replace(/\/$/, '');
+  const site = s.row.name;
+  const rows: [string, string][] = (
+    kind === 'booking'
+      ? [['Name', data.name], ['Phone', data.phone], ['Email', data.email], ['Service', data.service], ['Date', prettyDate(data.date)], ['Time', data.time], ['Note', data.message]]
+      : kind === 'contact'
+        ? [['Name', data.name], ['Phone', data.phone], ['Email', data.email], ['Message', data.message]]
+        : [['Email', data.email]]
+  ).filter(([, v]) => !!v) as [string, string][];
+  rows.push(['Page', page]);
+  const heading = kind === 'booking' ? 'New booking request' : kind === 'contact' ? 'New message from your website' : 'New newsletter subscriber';
+  const subject = kind === 'booking' ? `New booking request: ${data.service || 'appointment'}, ${prettyDate(data.date)} at ${data.time} (${site})` : kind === 'contact' ? `New message from ${data.name || 'a visitor'} (${site})` : `New subscriber (${site})`;
+  const link = `${base}/sites/${s.row.id}/leads`;
+  const intro = kind === 'booking' ? 'Call or message them to confirm the time.' : kind === 'contact' ? (data.email ? 'Reply to this email to answer them directly.' : 'Call or message them on the number above.') : 'They signed up on your website.';
+  await sendMail(db, {
+    kind: 'lead',
+    ref: s.row.id,
+    to: owner.email,
+    fromName: brand,
+    replyTo: data.email || undefined,
+    subject,
+    text: `${heading} on ${site}.\n\n${rows.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${intro}\nAll leads: ${link}\n\nYou can turn these emails off in Account settings.`,
+    html: mailHtml({ brand, heading: `${heading}`, paras: [`On ${site}. ${intro}`], rows, button: { text: 'Open leads', url: link }, foot: 'You can turn these emails off in Account settings.' }),
   });
 }

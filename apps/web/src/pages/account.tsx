@@ -5,7 +5,7 @@ import { del, patch, post } from '../lib/api';
 import { Link, useLocation, useTitle } from '../lib/router';
 import { useSession, type Limits } from '../lib/session';
 import { ago, date, dateTime, money } from '../lib/format';
-import { Badge, Button, Callout, confirmDialog, CopyField, Empty, Loadable, Modal, PageHead, Panel, StatusBadge, TextInput, toast, useAction, useData } from '../ui/kit';
+import { Badge, Button, Callout, confirmDialog, CopyField, Empty, Loadable, Modal, PageHead, Panel, StatusBadge, Switch, TextInput, toast, useAction, useData } from '../ui/kit';
 
 export function Account({ params }: { params: Record<string, string> }) {
   const { branding } = useSession();
@@ -51,6 +51,17 @@ function Profile() {
             </Button>
           </div>
         </form>
+      </Panel>
+      <Panel title="Email alerts">
+        <Switch
+          checked={user.notifyLeads !== false}
+          onChange={async (v) => {
+            if (await run('notify', () => patch('/api/auth/profile', { notifyLeads: v }), v ? 'Lead alerts on' : 'Lead alerts off')) refresh();
+          }}
+          label="Email me when someone sends a message, books or subscribes on my websites"
+          help={`Alerts go to ${user.email}. Every lead is also kept under Leads on each website.`}
+          disabled={busy === 'notify'}
+        />
       </Panel>
       <Panel title="Account">
         <dl className="kv">

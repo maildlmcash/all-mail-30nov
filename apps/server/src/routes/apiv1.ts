@@ -2,7 +2,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { normSite } from '@aiw/renderer';
-import { listTemplates } from '@aiw/templates';
+import { listCatalog, designMeta, type CatalogTemplate } from '@aiw/templates';
 import { config } from '../config.ts';
 import type { DB } from '../db/index.ts';
 import { json, now } from '../db/index.ts';
@@ -57,11 +57,19 @@ export default async function apiV1Routes(app: FastifyInstance, db: DB) {
     return { data: { ...publicUser(a.user), scopes: a.scopes, limits: await limitsFor(db, a.user) } };
   });
 
+  const tplOut = (t: CatalogTemplate) => ({ id: t.id, name: t.name, industry: t.industry, layout: t.archetype, layoutName: t.archetypeName, summary: t.summary, mood: t.mood, palette: t.palette, colors: t.colors, font: t.font, fonts: t.fonts, style: t.style, pages: t.pages });
   app.get('/api/v1/templates', rl, async (req) => {
     await apiAuth(req);
-    const q = parse(z.object({ industry: z.string().max(40).optional(), mood: z.string().max(20).optional(), fontKind: z.string().max(20).optional(), page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(60).default(24) }), req.query);
-    const r = listTemplates(q);
-    return { data: r.items.map((t) => ({ id: t.id, title: t.title, industry: t.industry, mood: t.mood, colors: t.colors, fonts: t.fonts, style: t.style, hero: t.hero })), meta: { total: r.total, page: r.page, pages: r.pages } };
+    const q = parse(z.object({ industry: z.string().max(40).optional(), layout: z.string().max(20).optional(), mood: z.string().max(20).optional(), q: z.string().max(60).optional(), page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(60).default(24) }), req.query);
+    const r = listCatalog({ industry: q.industry, archetype: q.layout, mood: q.mood, q: q.q, page: q.page, pageSize: q.pageSize });
+    return { data: r.items.map(tplOut), meta: { total: r.total, page: r.page, pages: r.pages } };
+  });
+
+  app.get('/api/v1/templates/:id', rl, async (req) => {
+    await apiAuth(req);
+    const t = designMeta(String((req.params as any).id ?? '').slice(0, 120));
+    if (!t) fail(404, 'Template not found');
+    return { data: tplOut(t!) };
   });
 
   app.get('/api/v1/sites', rl, async (req) => {
@@ -79,7 +87,7 @@ export default async function apiV1Routes(app: FastifyInstance, db: DB) {
         name: z.string().trim().min(2).max(120),
         templateId: z.string().max(120).optional(),
         ownerId: z.string().max(40).optional(),
-        instant: z.object({ industry: z.string().max(40), city: z.string().max(80).optional(), phone: z.string().max(40).optional(), email: z.string().max(160).optional(), whatsapp: z.string().max(40).optional(), mood: z.string().max(20).optional(), style: z.string().max(20).optional(), hero: z.string().max(20).optional(), lang: z.string().max(5).optional() }).optional(),
+        instant: z.object({ industry: z.string().max(40), city: z.string().max(80).optional(), phone: z.string().max(40).optional(), email: z.string().max(160).optional(), whatsapp: z.string().max(40).optional(), mood: z.string().max(20).optional(), style: z.string().max(20).optional(), hero: z.string().max(20).optional(), layout: z.string().max(20).optional(), lang: z.string().max(5).optional() }).optional(),
         site: z.record(z.string(), z.any()).optional(),
       }),
       req.body,

@@ -88,7 +88,7 @@ export async function pickGateway(db: DB, owners: [string, string][], preferred?
 }
 
 // ---------------------------------------------------------------- orders + checkout
-export interface OrderRow { id: string; tenant_id: string; user_id: string | null; site_id: string | null; kind: 'plan' | 'product'; ref: string | null; description: string; amount_paise: number; currency: string; gateway: GatewayId; gateway_owner: string; gateway_ref: string | null; payment_ref: string | null; status: string; customer: string; meta: string; created_at: string }
+export interface OrderRow { id: string; tenant_id: string; user_id: string | null; site_id: string | null; kind: 'plan' | 'product'; ref: string | null; description: string; amount_paise: number; refunded_paise?: number; currency: string; gateway: GatewayId; gateway_owner: string; gateway_ref: string | null; payment_ref: string | null; status: string; customer: string; meta: string; created_at: string }
 
 export async function createOrder(db: DB, o: Omit<OrderRow, 'id' | 'status' | 'gateway_ref' | 'payment_ref' | 'created_at' | 'customer' | 'meta'> & { customer?: object; meta?: object }) {
   const id = rid('ord', 10);
@@ -202,6 +202,8 @@ export async function markPaid(db: DB, orderId: string, paymentRef: string, via:
       if (tenant?.kind === 'distributor' && order.gateway_owner === 'tenant:tn_platform' && order.gateway !== 'test') {
         const commission = Math.floor((Number(order.amount_paise) * Number(tenant.commission_pct)) / 100);
         await db.run('UPDATE tenants SET wallet_paise = wallet_paise + ? WHERE id = ?', [commission, tenant.id]);
+        // Remembered on the order so a later refund takes back exactly what was credited.
+        await db.run('UPDATE orders SET meta = ? WHERE id = ?', [JSON.stringify({ ...json<any>(order.meta, {}), commission: { tenant: tenant.id, paise: commission } }), order.id]);
       }
     }
   }
@@ -210,3 +212,88 @@ export async function markPaid(db: DB, orderId: string, paymentRef: string, via:
   await audit(db, { actor: actorId, tenant: order.tenant_id, action: 'order.paid', target: order.id, meta: { via, gateway: order.gateway, amount: Number(order.amount_paise) } });
   return true;
 }
+
+// ---------------------------------------------------------------- refunds
+export const REFUNDABLE = ['paid', 'partially_refunded'];
+
+/**
+ * Refunds all or part of a paid order. Razorpay and Stripe refunds go through their APIs (money returns to the
+ * buyer's original payment method); UPI and test payments are recorded only, because nothing can pull money back
+ * from a UPI transfer. The amount is reserved first, so two clicks can never refund more than was paid.
+ */
+export async function refundOrder(db: DB, orderId: string, amountPaise: number, actor: { id: string }, reason: string, opts: { endPlan?: boolean } = {}): Promise<{ manual: boolean; status: string; refundRef: string | null }> {
+  const o = await db.get<OrderRow>('SELECT * FROM orders WHERE id = ?', [orderId]);
+  if (!o) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+  if (!REFUNDABLE.includes(o.status)) throw Object.assign(new Error('Only paid orders can be refunded'), { statusCode: 400 });
+  const left = Number(o.amount_paise) - Number(o.refunded_paise ?? 0);
+  const amount = Math.round(amountPaise);
+  if (!(amount > 0) || amount > left) throw Object.assign(new Error(`You can refund up to ${(left / 100).toFixed(2)} ${o.currency}`), { statusCode: 400 });
+  const held = await db.run("UPDATE orders SET refunded_paise = refunded_paise + ?, updated_at = ? WHERE id = ? AND refunded_paise + ? <= amount_paise AND status IN ('paid', 'partially_refunded')", [amount, now(), o.id, amount]);
+  if (held.changes !== 1) throw Object.assign(new Error('This order changed in the meantime. Reload and try again.'), { statusCode: 409 });
+  let refundRef: string | null = null;
+  const manual = o.gateway === 'upi' || o.gateway === 'test';
+  try {
+    if (!manual) {
+      const [kind, id] = o.gateway_owner.split(':');
+      const cfg = await getGatewayConfig(db, kind, id, o.gateway);
+      if (!cfg) throw Object.assign(new Error('The payment account for this order is no longer connected, so the gateway cannot refund it.'), { statusCode: 400 });
+      if (!o.payment_ref) throw Object.assign(new Error('This order has no payment reference to refund.'), { statusCode: 400 });
+      if (o.gateway === 'razorpay') {
+        // Razorpay has no idempotency key for refunds. If an earlier attempt timed out after Razorpay
+        // had already refunded, its refunds total is higher than ours: record that one instead of refunding twice.
+        const known = Number(o.refunded_paise ?? 0);
+        const list = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(o.payment_ref)}/refunds?count=100`, { signal: AbortSignal.timeout(15_000), headers: { authorization: basic(cfg.keyId, cfg.keySecret) } })
+          .then((r): Promise<any> | null => (r.ok ? r.json() : null))
+          .catch(() => null);
+        const items: any[] = Array.isArray(list?.items) ? list.items : [];
+        const atGateway = items.filter((x) => x.status !== 'failed').reduce((n, x) => n + Number(x.amount || 0), 0);
+        if (atGateway - known >= amount) {
+          refundRef = String(items.sort((a, b) => Number(b.created_at) - Number(a.created_at))[0]?.id ?? '') || null;
+        }
+      }
+      if (o.gateway === 'razorpay' && !refundRef) {
+        const r = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(o.payment_ref)}/refund`, { method: 'POST', signal: AbortSignal.timeout(15_000), headers: { 'content-type': 'application/json', authorization: basic(cfg.keyId, cfg.keySecret) }, body: JSON.stringify({ amount, speed: 'normal', notes: { order_id: o.id }, receipt: `${o.id}-${Date.now()}`.slice(0, 40) }) });
+        const j: any = await r.json().catch(() => ({}));
+        if (!r.ok || !j.id) throw Object.assign(new Error(`Razorpay did not refund it: ${j?.error?.description || 'no reason given'}`), { statusCode: 422 });
+        refundRef = String(j.id);
+      } else if (o.gateway === 'stripe') {
+        const form = new URLSearchParams({ payment_intent: o.payment_ref, amount: String(amount), 'metadata[order_id]': o.id });
+        const r = await fetch('https://api.stripe.com/v1/refunds', { method: 'POST', signal: AbortSignal.timeout(15_000), headers: { authorization: `Bearer ${cfg.secretKey}`, 'content-type': 'application/x-www-form-urlencoded', 'idempotency-key': `${o.id}-${amount}-${Number(o.refunded_paise ?? 0)}` }, body: form });
+        const j: any = await r.json().catch(() => ({}));
+        if (!r.ok || !j.id) throw Object.assign(new Error(`Stripe did not refund it: ${j?.error?.message || 'no reason given'}`), { statusCode: 422 });
+        refundRef = String(j.id);
+      }
+    }
+  } catch (e: any) {
+    await db.run('UPDATE orders SET refunded_paise = refunded_paise - ?, updated_at = ? WHERE id = ?', [amount, now(), o.id]);
+    // No answer from the gateway: say what to do. A retry finds a refund that did go through (see above).
+    if (e?.name === 'TimeoutError' || e?.name === 'AbortError' || e instanceof TypeError)
+      throw Object.assign(new Error(`${o.gateway === 'stripe' ? 'Stripe' : 'Razorpay'} did not answer in time. Check the payment in its dashboard, then try again; a refund that already went through is recorded, not sent twice.`), { statusCode: 422 });
+    throw e;
+  }
+  // The status comes from the stored total, so two refunds at the same moment cannot leave it wrong.
+  await db.run("UPDATE orders SET status = CASE WHEN refunded_paise >= amount_paise THEN 'refunded' ELSE 'partially_refunded' END, updated_at = ? WHERE id = ?", [now(), o.id]);
+  const after = await db.get<OrderRow>('SELECT * FROM orders WHERE id = ?', [o.id]);
+  const status = after!.status;
+  const meta = json<any>(after!.meta, {});
+  meta.refunds = [...(meta.refunds ?? []), { amount, at: now(), by: actor.id, reason: reason.slice(0, 300), ref: refundRef, manual }];
+  // Commission credited to a reseller for this sale is taken back in proportion.
+  if (meta.commission?.tenant && meta.commission.paise > 0) {
+    const back = Math.floor((meta.commission.paise * amount) / Number(o.amount_paise));
+    if (back > 0) {
+      await db.run('UPDATE tenants SET wallet_paise = wallet_paise - ? WHERE id = ?', [back, meta.commission.tenant]);
+      meta.commission.reversedPaise = Number(meta.commission.reversedPaise ?? 0) + back;
+    }
+  }
+  await db.run('UPDATE orders SET meta = ?, updated_at = ? WHERE id = ?', [JSON.stringify(meta), now(), o.id]);
+  if (o.kind === 'plan' && o.user_id && status === 'refunded' && opts.endPlan) await db.run('UPDATE users SET plan_expires_at = ? WHERE id = ? AND plan_id = ?', [now(), o.user_id, o.ref]);
+  const owner = o.site_id ? await db.get<User>('SELECT u.* FROM users u JOIN sites s ON s.owner_id = u.id WHERE s.id = ?', [o.site_id]) : await db.get<User>('SELECT * FROM users WHERE id = ?', [o.user_id]);
+  if (owner) emit(db, owner, 'order.refunded', { id: o.id, kind: o.kind, amount: amount / 100, currency: o.currency, refundedTotal: Number(after!.refunded_paise) / 100, status, gateway: o.gateway, refundRef, manual });
+  await audit(db, { actor: actor.id, tenant: o.tenant_id, action: 'order.refund', target: o.id, meta: { amount, status, gateway: o.gateway, manual, refundRef, endPlan: !!opts.endPlan } });
+  return { manual, status, refundRef };
+}
+
+/** What the dashboards show for an order. */
+export const orderView = (o: any) => ({
+  id: o.id, kind: o.kind, description: o.description, email: o.email ?? undefined, amount: Number(o.amount_paise) / 100, refunded: Number(o.refunded_paise ?? 0) / 100, currency: o.currency, gateway: o.gateway, status: o.status, paymentRef: o.payment_ref, createdAt: o.created_at, refundable: REFUNDABLE.includes(o.status),
+});

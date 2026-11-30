@@ -3,9 +3,10 @@ type Op = { m: string; p: string; s: string; scope?: string; body?: Record<strin
 
 const OPS: Op[] = [
   { m: 'get', p: '/me', s: 'Current key owner, scopes and plan limits' },
-  { m: 'get', p: '/templates', s: 'Browse 13.8 lakh template variations', query: ['industry', 'mood', 'fontKind', 'page', 'pageSize'] },
+  { m: 'get', p: '/templates', s: 'Browse 4,500 designer templates (150 per business type)', query: ['industry', 'layout', 'mood', 'q', 'page', 'pageSize'] },
+  { m: 'get', p: '/templates/{id}', s: 'One template: layout, colours, type and pages' },
   { m: 'get', p: '/sites', s: 'List sites', scope: 'sites:read', query: ['q', 'limit', 'offset'] },
-  { m: 'post', p: '/sites', s: 'Create a site from a template, the instant generator or raw JSON', scope: 'sites:write', body: { name: { type: 'string' }, templateId: { type: 'string' }, ownerId: { type: 'string', description: 'Distributors: create for a client (needs clients:write)' }, instant: { type: 'object', properties: { industry: { type: 'string' }, city: { type: 'string' }, phone: { type: 'string' }, email: { type: 'string' }, whatsapp: { type: 'string' }, mood: { type: 'string' }, style: { type: 'string' }, hero: { type: 'string' } } }, site: { type: 'object' } } },
+  { m: 'post', p: '/sites', s: 'Create a site from a template, the instant generator or raw JSON', scope: 'sites:write', body: { name: { type: 'string' }, templateId: { type: 'string' }, ownerId: { type: 'string', description: 'Distributors: create for a client (needs clients:write)' }, instant: { type: 'object', properties: { industry: { type: 'string' }, city: { type: 'string' }, phone: { type: 'string' }, email: { type: 'string' }, whatsapp: { type: 'string' }, mood: { type: 'string' }, style: { type: 'string' }, layout: { type: 'string', description: 'classic, editorial, bento, express, showcase, minimal, story, bold, signature or local' } } }, site: { type: 'object' } } },
   { m: 'get', p: '/sites/{id}', s: 'Get a site with its draft JSON', scope: 'sites:read', params: ['id'] },
   { m: 'put', p: '/sites/{id}', s: 'Replace the draft JSON', scope: 'sites:write', params: ['id'], body: { draft: { type: 'object' } } },
   { m: 'post', p: '/sites/{id}/publish', s: 'Publish the current draft', scope: 'sites:publish', params: ['id'] },

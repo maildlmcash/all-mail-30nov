@@ -9,8 +9,10 @@ import { useSession } from '../lib/session';
 import { ago, date, dateTime, hostOf, money, num } from '../lib/format';
 import {
   Badge, Button, Callout, confirmDialog, CopyField, Empty, Loadable, PageHead, Panel, SelectInput, StatusBadge, TextInput, toast, useAction, useData,
+  OrderStatus,
 } from '../ui/kit';
 import { ColumnChart, HBars } from '../ui/chart';
+import { RefundDialog, type RefundableOrder } from '../ui/refund';
 import { SiteThumb, type SiteSummary } from './home';
 
 interface Domain { id: string; hostname: string; status: string; lastError: string | null; verifiedAt: string | null; records: { type: string; name: string; value: string; purpose: string }[] }
@@ -329,7 +331,7 @@ function Leads({ site }: { site: SiteSummary }) {
         >
           {items.length === 0 ? (
             <Empty icon={<Inbox />} title="No leads yet">
-              Messages sent through your contact and newsletter forms appear here, and can be sent to your own system with a webhook.
+              Messages, booking requests and newsletter sign-ups from your website appear here. A webhook can send them to your own system too.
             </Empty>
           ) : (
             <div className="table-wrap">
@@ -339,7 +341,7 @@ function Leads({ site }: { site: SiteSummary }) {
                     <th>Received</th>
                     <th>Name</th>
                     <th>Contact</th>
-                    <th>Message</th>
+                    <th>Message or booking</th>
                     <th />
                   </tr>
                 </thead>
@@ -354,7 +356,21 @@ function Leads({ site }: { site: SiteSummary }) {
                           {l.data.phone && <a href={`tel:${l.data.phone}`}>{l.data.phone}</a>}
                         </div>
                       </td>
-                      <td style={{ maxWidth: 420, whiteSpace: 'pre-wrap', fontWeight: 400 }}>{l.data.message || <span className="muted">Newsletter sign-up</span>}</td>
+                      <td style={{ maxWidth: 420, whiteSpace: 'pre-wrap', fontWeight: 400 }}>
+                        {l.data.type === 'booking' ? (
+                          <div className="stack" style={{ '--gap': '.25rem' } as any}>
+                            <span>
+                              <Badge tone="brand">Booking</Badge> <b>{l.data.service || 'Appointment'}</b>
+                            </span>
+                            <span>
+                              {l.data.date ? new Date(l.data.date + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }) : ''} {l.data.time ? `· ${l.data.time}` : ''}
+                            </span>
+                            {l.data.message && <span className="muted">{l.data.message}</span>}
+                          </div>
+                        ) : (
+                          l.data.message || <span className="muted">Newsletter sign-up</span>
+                        )}
+                      </td>
                       <td>
                         <button
                           type="button"
@@ -509,7 +525,7 @@ export function GatewayEditor({ gateways, save }: { gateways: Gw[]; save: (id: s
         .map((g) => (
           <div key={g.id} className="panel" style={{ borderRadius: 'var(--r-m)' }}>
             <div className="list">
-              <div className="item">
+              <div className="item wrap-sm">
                 <div className="grow">
                   <div className="title">{g.name}</div>
                   <div className="small muted">{g.description}</div>
@@ -569,8 +585,9 @@ export function GatewayEditor({ gateways, save }: { gateways: Gw[]; save: (id: s
 
 function Payments({ site }: { site: SiteSummary }) {
   const state = useData<{ gateways: Gw[]; ecommerce: boolean }>(`/api/sites/${site.id}/payments`);
-  const orders = useData<{ orders: { id: string; description: string; amount: number; currency: string; gateway: string; status: string; paymentRef: string | null; createdAt: string }[] }>(`/api/sites/${site.id}/orders`);
+  const orders = useData<{ orders: (RefundableOrder & { status: string; paymentRef: string | null; createdAt: string; refundable: boolean })[] }>(`/api/sites/${site.id}/orders`);
   const { busy, run } = useAction();
+  const [refund, setRefund] = useState<RefundableOrder | null>(null);
   return (
     <Loadable state={state}>
       {(p) => (
@@ -606,15 +623,23 @@ function Payments({ site }: { site: SiteSummary }) {
                           <tr key={o.id}>
                             <td className="nowrap">{dateTime(o.createdAt)}</td>
                             <td>{o.description}</td>
-                            <td className="num">{money(o.amount, o.currency)}</td>
+                            <td className="num">
+                              {money(o.amount, o.currency)}
+                              {o.refunded > 0 && <div className="tiny muted">−{money(o.refunded, o.currency)} refunded</div>}
+                            </td>
                             <td>{o.gateway.toUpperCase()}</td>
                             <td>
-                              <StatusBadge status={o.status} />
+                              <OrderStatus status={o.status} />
                             </td>
-                            <td>
-                              {o.gateway === 'upi' && o.status !== 'paid' && (
+                            <td className="nowrap">
+                              {o.gateway === 'upi' && (o.status === 'pending' || o.status === 'created') && (
                                 <Button size="sm" busy={busy === o.id} onClick={() => run(o.id, () => post(`/api/sites/${site.id}/orders/${o.id}/mark-paid`), 'Marked as paid').then(orders.reload)}>
                                   Received
+                                </Button>
+                              )}
+                              {o.refundable && (
+                                <Button size="sm" onClick={() => setRefund(o)}>
+                                  Refund
                                 </Button>
                               )}
                             </td>
@@ -627,6 +652,7 @@ function Payments({ site }: { site: SiteSummary }) {
               }
             </Loadable>
           </Panel>
+          {refund && <RefundDialog key={refund.id} order={refund} url={`/api/sites/${site.id}/orders/${refund.id}/refund`} onClose={() => setRefund(null)} onDone={orders.reload} />}
         </div>
       )}
     </Loadable>

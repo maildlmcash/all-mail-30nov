@@ -40,4 +40,22 @@ CREATE TABLE app_builds (id TEXT PRIMARY KEY, site_id TEXT NOT NULL, user_id TEX
 CREATE INDEX app_builds_site ON app_builds (site_id)
 `,
   },
+  {
+    id: '002_email',
+    sql: `
+CREATE TABLE email_outbox (id TEXT PRIMARY KEY, to_addr TEXT NOT NULL, subject TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT, status TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL);
+CREATE INDEX email_outbox_created ON email_outbox (created_at);
+CREATE TABLE password_resets (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, used_at TEXT, ip TEXT, created_at TEXT NOT NULL);
+CREATE INDEX password_resets_user ON password_resets (user_id, created_at);
+ALTER TABLE users ADD COLUMN notify TEXT NOT NULL DEFAULT '{}'
+`,
+  },
+  {
+    id: '003_refunds_payouts',
+    sql: `
+ALTER TABLE orders ADD COLUMN refunded_paise BIGINT NOT NULL DEFAULT 0;
+CREATE TABLE payouts (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, amount_paise BIGINT NOT NULL, method TEXT NOT NULL, details_enc TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'requested', reference TEXT, note TEXT, requested_by TEXT NOT NULL, decided_by TEXT, created_at TEXT NOT NULL, decided_at TEXT);
+CREATE INDEX payouts_tenant ON payouts (tenant_id, created_at)
+`,
+  },
 ];

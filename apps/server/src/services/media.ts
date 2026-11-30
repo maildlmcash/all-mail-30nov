@@ -6,6 +6,7 @@ import type { DB } from '../db/index.ts';
 import { now } from '../db/index.ts';
 import { fail } from '../core.ts';
 import { rid } from '../security/crypto.ts';
+import { stripMetadata } from './image-meta.ts';
 
 /** Accept only raster images whose bytes match their type (SVG is refused: it can carry script). */
 export function sniffImage(b: Buffer): { mime: string; ext: string } | null {
@@ -21,9 +22,11 @@ export function sniffImage(b: Buffer): { mime: string; ext: string } | null {
 
 export const MAX_UPLOAD = 8 * 1024 * 1024;
 
-export async function saveUpload(db: DB, ownerId: string, siteId: string | null, filename: string, data: Buffer, quotaMb: number) {
-  const kind = sniffImage(data);
+export async function saveUpload(db: DB, ownerId: string, siteId: string | null, filename: string, upload: Buffer, quotaMb: number) {
+  const kind = sniffImage(upload);
   if (!kind) fail(415, 'Only PNG, JPG, WebP, GIF and AVIF images are allowed');
+  // Location, camera and editing metadata never reach the public website.
+  const data = stripMetadata(upload, kind!.mime);
   const used = Number((await db.get('SELECT COALESCE(SUM(size), 0) AS n FROM media WHERE owner_id = ?', [ownerId]))?.n ?? 0);
   if (used + data.length > quotaMb * 1024 * 1024) fail(402, 'Storage limit reached for your plan');
   const id = rid('m', 12);

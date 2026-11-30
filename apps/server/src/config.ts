@@ -64,7 +64,9 @@ export const config = {
   scryptLogN: Number(env.SCRYPT_LOG_N || 17),
   allowPrivateWebhooks: env.WEBHOOK_ALLOW_PRIVATE === '1',
   domainVerifyBypass: env.DOMAIN_VERIFY_BYPASS === '1',
-  enableTestGateway: env.ENABLE_TEST_GATEWAY === '1' || env.NODE_ENV !== 'production',
+  // Simulated checkout never takes money, so it must be impossible to switch on by accident in a real
+  // deployment: on by default only when running locally outside production, otherwise opt-in.
+  enableTestGateway: env.ENABLE_TEST_GATEWAY === '1' || (env.ENABLE_TEST_GATEWAY !== '0' && !serverless && env.NODE_ENV !== 'production'),
   logLevel: env.LOG_LEVEL || (env.NODE_ENV === 'production' ? 'info' : 'warn'),
 };
 

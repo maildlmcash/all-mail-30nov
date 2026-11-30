@@ -34,6 +34,9 @@ const APP_CSP = [
   config.https ? 'upgrade-insecure-requests' : '',
 ].filter(Boolean).join('; ');
 
+// Dashboard bundles and icons, and uploaded website images. Dynamic routes (QR codes, icons drawn per site) stay limited.
+const STATIC_RE = /^\/(?:assets\/[\w.-]+|favicon\.(?:svg|ico|png)|(?:__site\/)?media\/m_[A-Za-z0-9]+\.(?:png|jpg|gif|webp|avif))$/;
+
 export interface AppOptions {
   /** Dashboard HTML; read from WEB_DIST when not given. */
   indexHtml?: string | null;
@@ -89,7 +92,11 @@ export async function buildApp(db: DB, opts: AppOptions = {}): Promise<FastifyIn
     global: true,
     max: 600,
     timeWindow: '1 minute',
-    errorResponseBuilder: (_req, ctx) => ({ statusCode: 429, error: `Too many requests. Please wait ${Math.ceil(ctx.ttl / 1000)} seconds.` }),
+    // Static files (dashboard bundles, icons, website images) are cheap and cached; they must never use up
+    // the budget that protects sign-in, forms and the API.
+    allowList: (req) => (req.method === 'GET' || req.method === 'HEAD') && STATIC_RE.test((req.url || '').split('?')[0]),
+    // A thrown object becomes the error our handler formats, so it needs `message`.
+    errorResponseBuilder: (_req, ctx) => ({ statusCode: 429, error: 'Too Many Requests', message: `Too many requests. Please wait ${Math.ceil(ctx.ttl / 1000)} seconds and try again.` }),
   });
 
   app.addHook('onSend', async (req, reply, payload) => {
@@ -162,6 +169,8 @@ export async function buildApp(db: DB, opts: AppOptions = {}): Promise<FastifyIn
   app.get('/*', async (req, reply) => {
     if (hostOf(req).kind !== 'app') return reply.code(404).send('Not found');
     if (req.url.startsWith('/api/')) return reply.code(404).send({ error: 'Not found' });
+    // A missing file (favicon.ico, an old bundle, a typo) is a real 404, never the dashboard page.
+    if (/\.[a-z0-9]{2,5}$/i.test(req.url.split('?')[0])) return reply.code(404).type('text/plain').send('Not found');
     if (!indexHtml) return reply.type('text/html').send('<!doctype html><title>API running</title><p style="font-family:system-ui;padding:2rem">The API is running. Start the dashboard with <code>npm run dev</code> (Vite on port 5173) or build it with <code>npm run build</code>.</p>');
     return reply.type('text/html; charset=utf-8').header('cache-control', 'no-cache').send(indexHtml);
   });

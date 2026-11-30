@@ -32,12 +32,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 class Client {
   cookies = new Map<string, string>();
   csrf = '';
-  constructor(public host = 'app.test') {}
+  constructor(public host = 'app.test', public ip = '127.0.0.1') {}
   async call(method: string, url: string, body?: unknown, headers: Record<string, string> = {}) {
     const isForm = typeof body === 'string';
     const res = await app.inject({
       method: method as any,
       url,
+      remoteAddress: this.ip,
       payload: body as any,
       headers: {
         host: this.host,
@@ -274,6 +275,117 @@ test('white-label distributor: own brand, clients, plan limits, billing via test
   assert.equal(ov.data.sites, 2);
 });
 
+test('refunds: only the account that was paid can refund, never more than was paid; plan ends on full refund', async () => {
+  const client = new Client('panel.pixel.test', '10.0.1.1');
+  await client.login('meena@shop.test', 'Boutique-Surat-2026');
+  const dist = new Client('app.test', '10.0.1.2');
+  await dist.login('ravi@pixel.test', 'Pixel-Agency-2026');
+  const order = await db.get("SELECT * FROM orders WHERE kind = 'plan' AND status = 'paid' ORDER BY created_at DESC LIMIT 1");
+  assert.ok(order, 'the plan purchase from the reseller test');
+  const platformPaid = order.gateway_owner === 'tenant:tn_platform';
+  const [ok, other] = platformPaid ? [admin, dist] : [dist, admin];
+  const okUrl = platformPaid ? `/api/admin/orders/${order.id}/refund` : `/api/distributor/orders/${order.id}/refund`;
+  const otherUrl = platformPaid ? `/api/distributor/orders/${order.id}/refund` : `/api/admin/orders/${order.id}/refund`;
+  assert.ok([403, 404].includes((await other.post(otherUrl, { amount: 1 })).status), 'the other party cannot refund it');
+  const total = Number(order.amount_paise) / 100;
+  assert.equal((await ok.post(okUrl, { amount: total + 1 })).status, 400, 'cannot refund more than was paid');
+  const part = await ok.post(okUrl, { amount: 100, reason: 'Goodwill' });
+  assert.equal(part.status, 200, JSON.stringify(part.data));
+  assert.equal(part.data.status, 'partially_refunded');
+  assert.equal(part.data.manual, true, 'test payments are recorded, not reversed through a gateway');
+  assert.equal((await client.get('/api/auth/me')).data.limits.sites > 1, true, 'a partial refund keeps the plan');
+  const rest = await ok.post(okUrl, { amount: total - 100, endPlan: true });
+  assert.equal(rest.status, 200, JSON.stringify(rest.data));
+  assert.equal(rest.data.status, 'refunded');
+  assert.equal((await ok.post(okUrl, { amount: 1 })).status, 400, 'nothing left to refund');
+  assert.equal((await client.get('/api/auth/me')).data.limits.sites, 1, 'a full refund with "end plan" ends the plan');
+  const row = await db.get('SELECT refunded_paise, meta FROM orders WHERE id = ?', [order.id]);
+  assert.equal(Number(row.refunded_paise), Number(order.amount_paise));
+  assert.equal(JSON.parse(row.meta).refunds.length, 2);
+});
+
+test('razorpay refunds: sent once, and an earlier timed-out refund is recorded instead of repeated', async () => {
+  const { setGatewayConfig } = await import('../apps/server/src/services/payments.ts');
+  await setGatewayConfig(db, 'tenant', 'tn_platform', 'razorpay', { keyId: 'rzp_test_AbCdEf123456', keySecret: 'SecretAbc1234567', webhookSecret: 'webhook-secret-1' });
+  const owner = await db.get("SELECT id FROM users WHERE email = 'owner@app.test'");
+  const mk = async (id: string) => {
+    const t = new Date().toISOString();
+    await db.run("INSERT INTO orders (id, tenant_id, user_id, kind, ref, description, amount_paise, currency, gateway, gateway_owner, payment_ref, status, created_at, updated_at) VALUES (?, 'tn_platform', ?, 'plan', 'x', 'Pro plan', 99900, 'INR', 'razorpay', 'tenant:tn_platform', ?, 'paid', ?, ?)", [id, owner.id, 'pay_' + id, t, t]);
+  };
+  await mk('ord_rzp1');
+  await mk('ord_rzp2');
+  const calls: string[] = [];
+  const real = globalThis.fetch;
+  let gatewayRefunds: any[] = [];
+  globalThis.fetch = (async (url: any, init?: any) => {
+    const u = String(url);
+    if (!u.startsWith('https://api.razorpay.com/')) return real(url, init);
+    calls.push(`${init?.method ?? 'GET'} ${u.replace('https://api.razorpay.com', '')}`);
+    assert.match(String(init?.headers?.authorization), /^Basic /);
+    if ((init?.method ?? 'GET') === 'GET') return new Response(JSON.stringify({ count: gatewayRefunds.length, items: gatewayRefunds }), { status: 200 });
+    const body = JSON.parse(init.body);
+    const r = { id: 'rfnd_new_' + calls.length, amount: body.amount, status: 'processed', created_at: 2 };
+    gatewayRefunds.push(r);
+    return new Response(JSON.stringify(r), { status: 200 });
+  }) as typeof fetch;
+  try {
+    // Normal refund: one POST with the amount in paise.
+    const a = await admin.post('/api/admin/orders/ord_rzp1/refund', { amount: 300, reason: 'Customer asked' });
+    assert.equal(a.status, 200, JSON.stringify(a.data));
+    assert.equal(a.data.status, 'partially_refunded');
+    assert.equal(a.data.refundRef, 'rfnd_new_2');
+    assert.deepEqual(calls, ['GET /v1/payments/pay_ord_rzp1/refunds?count=100', 'POST /v1/payments/pay_ord_rzp1/refund']);
+    // A refund that Razorpay already made (our earlier request timed out) is recorded, not sent again.
+    calls.length = 0;
+    gatewayRefunds = [{ id: 'rfnd_earlier', amount: 99900, status: 'processed', created_at: 1 }];
+    const b = await admin.post('/api/admin/orders/ord_rzp2/refund', { amount: 999 });
+    assert.equal(b.status, 200, JSON.stringify(b.data));
+    assert.equal(b.data.refundRef, 'rfnd_earlier');
+    assert.equal(b.data.status, 'refunded');
+    assert.deepEqual(calls, ['GET /v1/payments/pay_ord_rzp2/refunds?count=100'], 'no second refund was sent');
+    // A gateway error leaves nothing recorded.
+    globalThis.fetch = (async (url: any, init?: any) => (String(url).startsWith('https://api.razorpay.com/') ? ((init?.method ?? 'GET') === 'GET' ? new Response('{"items":[]}') : new Response(JSON.stringify({ error: { description: 'The refund amount is invalid' } }), { status: 400 })) : real(url, init))) as typeof fetch;
+    const c = await admin.post('/api/admin/orders/ord_rzp1/refund', { amount: 100 });
+    assert.equal(c.status, 422);
+    assert.match(c.data.error, /^Razorpay did not refund it: The refund amount is invalid/);
+    assert.equal(Number((await db.get('SELECT refunded_paise FROM orders WHERE id = ?', ['ord_rzp1'])).refunded_paise), 30000, 'the failed attempt was rolled back');
+  } finally {
+    globalThis.fetch = real;
+    await setGatewayConfig(db, 'tenant', 'tn_platform', 'razorpay', null);
+  }
+});
+
+test('reseller payouts: held from the balance, one request at a time, details visible only to the platform', async () => {
+  const dist = new Client('app.test', '10.0.1.3');
+  await dist.login('ravi@pixel.test', 'Pixel-Agency-2026');
+  const t = await db.get("SELECT id, wallet_paise FROM tenants WHERE kind = 'distributor' LIMIT 1");
+  await admin.patch(`/api/admin/distributors/${t.id}`, { walletAdjust: 1000 - Number(t.wallet_paise) / 100 });
+  assert.equal((await dist.get('/api/distributor/payouts')).data.balance, 1000);
+  assert.equal((await dist.post('/api/distributor/payouts', { method: 'upi', amount: 100, upi: 'ravi@okaxis' })).status, 400, 'below the minimum');
+  assert.equal((await dist.post('/api/distributor/payouts', { method: 'upi', amount: 5000, upi: 'ravi@okaxis' })).status, 400, 'more than the balance');
+  assert.equal((await dist.post('/api/distributor/payouts', { method: 'upi', amount: 600, upi: 'not a upi id' })).status, 400);
+  const r1 = await dist.post('/api/distributor/payouts', { method: 'upi', amount: 600, upi: 'ravi@okaxis' });
+  assert.equal(r1.status, 200, JSON.stringify(r1.data));
+  assert.equal((await dist.post('/api/distributor/payouts', { method: 'upi', amount: 500, upi: 'ravi@okaxis' })).status, 409, 'one waiting request at a time');
+  const mine = await dist.get('/api/distributor/payouts');
+  assert.equal(mine.data.balance, 400, 'the amount is held');
+  assert.match(mine.data.items[0].destination, /ra•••@okaxis/, 'masked for the reseller');
+  const all = await admin.get('/api/admin/payouts');
+  assert.match(all.data.items[0].destination, /ravi@okaxis/, 'full details for the platform owner');
+  assert.ok(!JSON.stringify(await db.get('SELECT details_enc FROM payouts WHERE id = ?', [r1.data.id])).includes('okaxis'), 'stored encrypted');
+  assert.equal((await admin.post(`/api/admin/payouts/${r1.data.id}`, { action: 'rejected', note: 'Please use a bank account' })).status, 200);
+  assert.equal((await dist.get('/api/distributor/payouts')).data.balance, 1000, 'declined money goes back');
+  const r2 = await dist.post('/api/distributor/payouts', { method: 'bank', amount: 1000, accountName: 'Ravi Kumar', accountNumber: '123456789012', ifsc: 'HDFC0001234' });
+  assert.equal(r2.status, 200, JSON.stringify(r2.data));
+  assert.equal((await admin.post(`/api/admin/payouts/${r2.data.id}`, { action: 'paid' })).status, 400, 'a reference is required');
+  assert.equal((await admin.post(`/api/admin/payouts/${r2.data.id}`, { action: 'paid', reference: 'UTR123456' })).status, 200);
+  assert.equal((await admin.post(`/api/admin/payouts/${r2.data.id}`, { action: 'rejected' })).status, 409, 'decided only once');
+  const done = await dist.get('/api/distributor/payouts');
+  assert.equal(done.data.balance, 0);
+  assert.equal(done.data.items[0].status, 'paid');
+  assert.equal((await dist.get('/api/admin/payouts')).status, 403);
+});
+
 test('two-factor login with TOTP and backup codes', async () => {
   const u = new Client();
   await u.post('/api/auth/register', { name: 'Two Factor', email: 'tf@app.test', password: 'Two-Factor-2026' });
@@ -303,17 +415,25 @@ test('two-factor login with TOTP and backup codes', async () => {
 });
 
 test('media upload accepts real images only', async () => {
-  const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
+  // A real 8×6 PNG, plus a text chunk that must not be published.
+  const real = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAIAAABxZ0isAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEUlEQVQImWM4EaCBFTEMpAQAs5U8Aes99OYAAAAASUVORK5CYII=', 'base64');
+  const text = Buffer.alloc(12 + 22);
+  text.writeUInt32BE(22, 0);
+  text.write('tEXtAuthor\0Ramesh Home Pune', 4, 'latin1');
+  const png = Buffer.concat([real.subarray(0, 33), text, real.subarray(33)]);
   const mp = (name: string, type: string, data: Buffer) => {
     const b = '----aiw' + Date.now();
     return { body: Buffer.concat([Buffer.from(`--${b}\r\nContent-Disposition: form-data; name="file"; filename="${name}"\r\nContent-Type: ${type}\r\n\r\n`), data, Buffer.from(`\r\n--${b}--\r\n`)]), type: `multipart/form-data; boundary=${b}` };
   };
-  const ok = mp('logo.png', 'image/png', Buffer.concat([png, Buffer.alloc(200)]));
+  const ok = mp('logo.png', 'image/png', png);
   const r = await admin.call('POST', '/api/media', ok.body, { 'content-type': ok.type });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.match(r.data.url, /^\/media\/m_[A-Za-z0-9]+\.png$/);
   const img = await new Client().get(r.data.url);
   assert.equal(img.status, 200);
+  assert.ok(!String(img.data).includes('Ramesh Home'), 'metadata is removed before the image is stored');
+  const broken = mp('cut.png', 'image/png', Buffer.concat([real.subarray(0, 40), Buffer.alloc(200)]));
+  assert.equal((await admin.call('POST', '/api/media', broken.body, { 'content-type': broken.type })).status, 415, 'a damaged image is refused');
   assert.match(String(img.headers['content-security-policy']), /sandbox/);
   const svg = mp('x.svg', 'image/svg+xml', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'));
   assert.equal((await admin.call('POST', '/api/media', svg.body, { 'content-type': svg.type })).status, 415, 'SVG (can carry scripts) is refused');
@@ -347,6 +467,71 @@ test('admin: plugins switch, audit chain verifies and detects tampering', async 
   await db.run("UPDATE audit_log SET action = 'tampered' WHERE seq = (SELECT MIN(seq) + 2 FROM audit_log)");
   const v2 = await admin.get('/api/admin/audit/verify');
   assert.equal(v2.data.ok, false, 'edited audit rows are detected');
+});
+
+test('forgotten password: same answer for every email, single-use expiring links, sessions revoked', async () => {
+  const { sha256 } = await import('../apps/server/src/security/crypto.ts');
+  const mk = await admin.post('/api/admin/users', { name: 'Reset Tester', email: 'reset@app.test', password: 'Copper-Kite-Window-2026', role: 'user' });
+  assert.equal(mk.status, 200, JSON.stringify(mk.data));
+  const c = new Client('app.test', '10.0.0.13');
+  const unknown = await c.post('/api/auth/forgot', { email: 'nobody@app.test' });
+  const known = await c.post('/api/auth/forgot', { email: 'reset@app.test' });
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(unknown.data, known.data, 'no account enumeration');
+  await sleep(400);
+  const out = await admin.get('/api/admin/email/outbox');
+  const mail = out.data.items.find((m: any) => m.kind === 'password_reset');
+  assert.ok(mail, 'the attempt is logged');
+  assert.equal(mail.status, 'skipped', 'email is not set up in tests');
+  const u = await db.get("SELECT id FROM users WHERE email = 'reset@app.test'");
+  const rows = await db.all('SELECT * FROM password_resets');
+  assert.equal(rows.length, 1, 'only the real account gets a link');
+  assert.equal(rows[0].user_id, u.id);
+  assert.ok(!JSON.stringify(out.data).includes(rows[0].token_hash), 'links are never shown in the outbox');
+
+  // A link we control, for the reset itself (the real one only exists in the email).
+  const other = new Client('app.test', '10.0.0.14');
+  await other.login('reset@app.test', 'Copper-Kite-Window-2026');
+  await db.run('INSERT INTO password_resets (id, user_id, token_hash, expires_at, created_at) VALUES (?,?,?,?,?)', ['pwr_test', u.id, sha256('t'.repeat(43)), new Date(Date.now() + 600_000).toISOString(), new Date().toISOString()]);
+  await db.run('INSERT INTO password_resets (id, user_id, token_hash, expires_at, created_at) VALUES (?,?,?,?,?)', ['pwr_old', u.id, sha256('o'.repeat(43)), new Date(Date.now() - 1000).toISOString(), new Date().toISOString()]);
+  assert.equal((await c.post('/api/auth/reset', { token: 'o'.repeat(43), password: 'Brand-New-Pass-2026' })).status, 400, 'expired links fail');
+  assert.equal((await c.post('/api/auth/reset', { token: 't'.repeat(43), password: 'short' })).status, 400, 'weak passwords fail');
+  assert.equal((await c.post('/api/auth/reset', { token: 't'.repeat(43), password: 'Brand-New-Pass-2026' })).status, 200);
+  assert.equal((await c.post('/api/auth/reset', { token: 't'.repeat(43), password: 'Another-New-Pass-2026' })).status, 400, 'links work once');
+  assert.equal((await other.get('/api/auth/me')).data.user, null, 'other sessions are signed out');
+  assert.equal((await new Client('app.test', '10.0.0.15').post('/api/auth/login', { email: 'reset@app.test', password: 'Copper-Kite-Window-2026' })).status, 401, 'old password stops working');
+  await new Client('app.test', '10.0.0.16').login('reset@app.test', 'Brand-New-Pass-2026');
+});
+
+test('email settings: secrets are write-only, lead alerts respect the owner switch', async () => {
+  const put = await admin.put('/api/admin/settings', { email: { provider: 'smtp', fromName: 'Test Brand', fromEmail: 'no-reply@app.test', replyTo: '', smtp: { host: 'smtp.example.com', port: 587, secure: false, user: 'mailer', pass: 'Sup3r-Secret-Pass' } } });
+  assert.equal(put.status, 200, JSON.stringify(put.data));
+  const got = await admin.get('/api/admin/settings');
+  assert.equal(got.data.email.smtp.host, 'smtp.example.com');
+  assert.equal(got.data.email.smtp.hasPass, true);
+  assert.ok(!JSON.stringify(got.data).includes('Sup3r-Secret-Pass'), 'password never returned');
+  assert.equal((await admin.put('/api/admin/settings', { email: { provider: 'smtp', fromEmail: 'no-reply@app.test', smtp: { host: 'bad host!' } } })).status, 400);
+  assert.equal((await admin.put('/api/admin/settings', { email: { provider: '' } })).status, 200, 'switch email off again');
+  assert.equal((await new Client().get('/api/public/branding')).data.emailReset, false);
+
+  const before = (await admin.get('/api/admin/email/outbox')).data.items.filter((m: any) => m.kind === 'lead').length;
+  const visitor = new Client(`${slug}.sites.test`);
+  const page = await visitor.get('/contact');
+  const form = String(page.data).match(/<form[^>]*action="\/_aiw\/form"[\s\S]*?<\/form>/)?.[0]!;
+  const field = (n: string) => form.match(new RegExp(`name="${n}" value="([^"]*)"`))?.[1] ?? '';
+  const base = `_b=${field('_b')}&_p=${encodeURIComponent(field('_p'))}&_t=${encodeURIComponent(field('_t'))}`;
+  await sleep(2100);
+  assert.equal((await visitor.post('/_aiw/form', `${base}&name=Ravi&phone=9876501234&message=Need+a+cake`)).status, 303);
+  await sleep(300);
+  const after = (await admin.get('/api/admin/email/outbox')).data.items.filter((m: any) => m.kind === 'lead');
+  assert.equal(after.length, before + 1, 'the owner is alerted');
+  assert.match(after[0].subject, /New message from Ravi/);
+  assert.equal((await admin.patch('/api/auth/profile', { notifyLeads: false })).status, 200);
+  assert.equal((await admin.get('/api/auth/me')).data.user.notifyLeads, false);
+  assert.equal((await visitor.post('/_aiw/form', `${base}&name=Sunita&phone=9876505678&message=Second+message`)).status, 303);
+  await sleep(300);
+  assert.equal((await admin.get('/api/admin/email/outbox')).data.items.filter((m: any) => m.kind === 'lead').length, before + 1, 'no alert once switched off');
+  await admin.patch('/api/auth/profile', { notifyLeads: true });
 });
 
 test('logout ends the session', async () => {

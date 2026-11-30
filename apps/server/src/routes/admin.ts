@@ -5,13 +5,14 @@ import { config } from '../config.ts';
 import type { DB } from '../db/index.ts';
 import { json, now } from '../db/index.ts';
 import { brandingFor, fail, getSetting, ipOf, isAdmin, parse, PLATFORM, publicUser, requireUser, setSetting, refreshHostMap, type User } from '../core.ts';
-import { encrypt, rid } from '../security/crypto.ts';
+import { decrypt, encrypt, rid } from '../security/crypto.ts';
 import { hashPassword, passwordProblem } from '../security/password.ts';
 import { audit, verifyAudit } from '../security/audit.ts';
 import { addDomain, domainView, verifyDomain } from '../services/domains.ts';
-import { gatewayStatus, GATEWAY_MAP, setGatewayConfig, type GatewayId } from '../services/payments.ts';
+import { gatewayStatus, GATEWAY_MAP, orderView, REFUNDABLE, refundOrder, setGatewayConfig, type GatewayId } from '../services/payments.ts';
 import { invalidateSite } from '../services/publish.ts';
 import { emit } from '../services/webhooks.ts';
+import { emailReady, getEmailSettings, mailHtml, sendMail } from '../services/email.ts';
 import { planView } from './account.ts';
 import { siteSummary } from '../services/sites.ts';
 
@@ -244,7 +245,51 @@ export default async function adminRoutes(app: FastifyInstance, db: DB) {
   app.get('/api/admin/payments', async (req) => {
     await admin(req);
     const orders = await db.all('SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id ORDER BY o.created_at DESC LIMIT 200');
-    return { gateways: await gatewayStatus(db, 'tenant', PLATFORM), orders: orders.map((o) => ({ id: o.id, kind: o.kind, description: o.description, email: o.email, amount: Number(o.amount_paise) / 100, currency: o.currency, gateway: o.gateway, status: o.status, createdAt: o.created_at })) };
+    return { gateways: await gatewayStatus(db, 'tenant', PLATFORM), orders: orders.map((o) => ({ ...orderView(o), refundable: REFUNDABLE.includes(o.status) && o.gateway_owner === `tenant:${PLATFORM}` })) };
+  });
+  // Refunds of payments made to the platform's own gateway (plan purchases by direct customers and reseller clients).
+  const refundBody = z.object({ amount: z.coerce.number().positive().max(10_000_000), reason: z.string().trim().max(300).default(''), endPlan: z.boolean().default(false) });
+  app.post('/api/admin/orders/:oid/refund', { config: { rateLimit: { max: 30, timeWindow: '10 minutes' } } }, async (req) => {
+    const a = await admin(req);
+    const b = parse(refundBody, req.body);
+    const o = await db.get('SELECT * FROM orders WHERE id = ?', [P(req).oid]);
+    if (!o) fail(404, 'Order not found');
+    if (o.gateway_owner !== `tenant:${PLATFORM}`) fail(403, 'This payment went to a reseller or a website owner. They can refund it from their own dashboard.');
+    return refundOrder(db, o.id, Math.round(b.amount * 100), a.user, b.reason, { endPlan: b.endPlan });
+  });
+
+  // ---- reseller payouts: commission balance paid out by the platform
+  const payoutView = (p: any, withDetails = false) => ({
+    id: p.id, tenantId: p.tenant_id, tenant: p.tenant_name ?? undefined, amount: Number(p.amount_paise) / 100, method: p.method, status: p.status, reference: p.reference, note: p.note, createdAt: p.created_at, decidedAt: p.decided_at,
+    destination: (() => {
+      try {
+        const d = JSON.parse(decrypt(p.details_enc, `payout:${p.tenant_id}`));
+        if (withDetails) return d.method === 'upi' ? `UPI: ${d.upi}` : `${d.accountName}, A/C ${d.accountNumber}, IFSC ${d.ifsc}`;
+        return d.method === 'upi' ? `UPI: ${String(d.upi).replace(/^(.{2}).*(@.*)$/, '$1•••$2')}` : `Bank A/C ••••${String(d.accountNumber).slice(-4)}`;
+      } catch {
+        return '';
+      }
+    })(),
+  });
+  app.get('/api/admin/payouts', async (req) => {
+    await admin(req);
+    const rows = await db.all('SELECT p.*, t.name AS tenant_name FROM payouts p LEFT JOIN tenants t ON t.id = p.tenant_id ORDER BY (p.status = ?) DESC, p.created_at DESC LIMIT 200', ['requested']);
+    return { items: rows.map((p) => payoutView(p, true)) };
+  });
+  app.post('/api/admin/payouts/:id', async (req) => {
+    const a = await admin(req);
+    const b = parse(z.object({ action: z.enum(['paid', 'rejected']), reference: z.string().trim().max(120).default(''), note: z.string().trim().max(300).default('') }), req.body);
+    if (b.action === 'paid' && !b.reference) fail(400, 'Enter the bank or UPI transaction reference (UTR).');
+    const p = await db.get('SELECT * FROM payouts WHERE id = ?', [P(req).id]);
+    if (!p) fail(404, 'Payout not found');
+    await db.tx(async (t) => {
+      const r = await t.run("UPDATE payouts SET status = ?, reference = ?, note = ?, decided_by = ?, decided_at = ? WHERE id = ? AND status = 'requested'", [b.action, b.reference || null, b.note || null, a.user.id, now(), p.id]);
+      if (r.changes !== 1) fail(409, 'This request was already decided.');
+      // A rejected request gives the money back to the reseller's balance.
+      if (b.action === 'rejected') await t.run('UPDATE tenants SET wallet_paise = wallet_paise + ? WHERE id = ?', [Number(p.amount_paise), p.tenant_id]);
+    });
+    await audit(db, { actor: a.user.id, tenant: p.tenant_id, action: `payout.${b.action}`, target: p.id, ip: ipOf(req), meta: { amount: Number(p.amount_paise), reference: b.reference } });
+    return { ok: true };
   });
   const gatewayRoute = (base: string, who: (req: any) => Promise<{ user: User }>, ownerOf: (u: User) => string) =>
     app.put(`${base}/:gw`, async (req) => {
@@ -289,19 +334,66 @@ export default async function adminRoutes(app: FastifyInstance, db: DB) {
   app.get('/api/admin/settings', async (req) => {
     await admin(req);
     const ai = await getSetting<any>(db, 'ai', {});
-    return { branding: await brandingFor(db, PLATFORM), ai: { provider: ai.provider ?? '', model: ai.model ?? '', hasKey: !!ai.keyEnc }, env: { appUrl: config.appUrl, sitesDomain: config.sitesDomain, https: config.https, testGateway: config.enableTestGateway, database: config.databaseUrl.startsWith('postgres') ? 'PostgreSQL' : 'SQLite' } };
+    const em = await getEmailSettings(db);
+    const email = { provider: em.provider ?? '', fromName: em.fromName ?? '', fromEmail: em.fromEmail ?? '', replyTo: em.replyTo ?? '', smtp: { host: em.smtp?.host ?? '', port: em.smtp?.port ?? 587, secure: !!em.smtp?.secure, user: em.smtp?.user ?? '', hasPass: !!em.smtp?.passEnc }, hasResendKey: !!em.resendKeyEnc, ready: emailReady(em) };
+    return { branding: await brandingFor(db, PLATFORM), ai: { provider: ai.provider ?? '', model: ai.model ?? '', hasKey: !!ai.keyEnc }, email, env: { appUrl: config.appUrl, sitesDomain: config.sitesDomain, sitesAddress: config.pathSites ? `${config.appHost}/s/<name>` : `<name>.${config.sitesDomain}`, https: config.https, testGateway: config.enableTestGateway, database: config.databaseUrl.startsWith('postgres') ? 'PostgreSQL' : 'SQLite' } };
   });
   app.put('/api/admin/settings', async (req) => {
     const a = await admin(req);
-    const b = parse(z.object({ branding: brandingSchema.optional(), ai: z.object({ provider: z.enum(['', 'anthropic', 'openai']), model: z.string().max(80).default(''), apiKey: z.string().max(300).optional() }).optional() }), req.body);
+    const b = parse(
+      z.object({
+        branding: brandingSchema.optional(),
+        ai: z.object({ provider: z.enum(['', 'anthropic', 'openai']), model: z.string().max(80).default(''), apiKey: z.string().max(300).optional() }).optional(),
+        email: z
+          .object({
+            provider: z.enum(['', 'smtp', 'resend']),
+            fromName: z.string().trim().max(80).default(''),
+            fromEmail: z.union([z.literal(''), z.string().trim().toLowerCase().email().max(160)]).default(''),
+            replyTo: z.union([z.literal(''), z.string().trim().toLowerCase().email().max(160)]).default(''),
+            smtp: z.object({ host: z.string().trim().max(200).regex(/^[a-z0-9.-]*$/i, 'Enter a host name like smtp.example.com').default(''), port: z.coerce.number().int().min(1).max(65535).default(587), secure: z.boolean().default(false), user: z.string().max(200).default(''), pass: z.string().max(300).optional() }).optional(),
+            resendKey: z.string().max(300).optional(),
+          })
+          .optional(),
+      }),
+      req.body,
+    );
     if (b.branding) await setSetting(db, 'branding', b.branding);
+    if (b.email) {
+      const prev = await getEmailSettings(db);
+      const e = b.email;
+      if (e.provider && !e.fromEmail) fail(400, 'Enter the address emails are sent from.');
+      if (e.provider === 'smtp' && !e.smtp?.host) fail(400, 'Enter the SMTP server host name.');
+      await setSetting(db, 'email', {
+        provider: e.provider || undefined,
+        fromName: e.fromName || undefined,
+        fromEmail: e.fromEmail || undefined,
+        replyTo: e.replyTo || undefined,
+        smtp: e.smtp?.host ? { host: e.smtp.host.toLowerCase(), port: e.smtp.port, secure: e.smtp.secure, user: e.smtp.user || undefined, passEnc: e.smtp.pass ? encrypt(e.smtp.pass, 'setting:email') : e.smtp.user && prev.smtp?.host === e.smtp.host.toLowerCase() ? prev.smtp?.passEnc : undefined } : undefined,
+        resendKeyEnc: e.resendKey ? encrypt(e.resendKey, 'setting:email') : e.provider === 'resend' ? prev.resendKeyEnc : undefined,
+      });
+    }
     if (b.ai) {
       const prev = await getSetting<any>(db, 'ai', {});
       await setSetting(db, 'ai', { provider: b.ai.provider || undefined, model: b.ai.model || undefined, keyEnc: b.ai.apiKey ? encrypt(b.ai.apiKey, 'setting:ai') : b.ai.provider ? prev.keyEnc : undefined });
     }
     invalidateSite();
-    await audit(db, { actor: a.user.id, tenant: PLATFORM, action: 'admin.settings', ip: ipOf(req), meta: { branding: !!b.branding, ai: !!b.ai } });
+    await audit(db, { actor: a.user.id, tenant: PLATFORM, action: 'admin.settings', ip: ipOf(req), meta: { branding: !!b.branding, ai: !!b.ai, email: !!b.email } });
     return { ok: true };
+  });
+
+  // ---- email: test message and the outbox log (recipient, subject and result only)
+  app.post('/api/admin/email/test', { config: { rateLimit: { max: 10, timeWindow: '10 minutes' } } }, async (req) => {
+    const a = await admin(req);
+    const b = parse(z.object({ to: z.string().trim().toLowerCase().email().max(160) }), req.body);
+    const brand = (await brandingFor(db, PLATFORM)).name;
+    const r = await sendMail(db, { kind: 'test', ref: a.user.id, to: b.to, subject: `Test email from ${brand}`, text: `This is a test email from ${brand}. If you can read it, email sending works.`, html: mailHtml({ brand, heading: 'Email works', paras: [`This is a test email from ${brand}. If you can read it, password resets and lead alerts will reach people too.`] }) });
+    if (!r.ok) fail(400, `The test email was not sent: ${r.error}`);
+    return { ok: true };
+  });
+  app.get('/api/admin/email/outbox', async (req) => {
+    await admin(req);
+    const rows = await db.all('SELECT id, to_addr, subject, kind, status, error, created_at FROM email_outbox ORDER BY created_at DESC LIMIT 100');
+    return { items: rows.map((r) => ({ id: r.id, to: r.to_addr, subject: r.subject, kind: r.kind, status: r.status, error: r.error, createdAt: r.created_at })) };
   });
 
   // ================================================================ DISTRIBUTOR (white-label reseller)
@@ -392,7 +484,47 @@ export default async function adminRoutes(app: FastifyInstance, db: DB) {
   app.get('/api/distributor/payments', async (req) => {
     const a = await distributor(req);
     const orders = await db.all('SELECT o.*, u.email FROM orders o LEFT JOIN users u ON u.id = o.user_id WHERE o.tenant_id = ? AND o.kind = ? ORDER BY o.created_at DESC LIMIT 200', [a.user.tenant_id, 'plan']);
-    return { gateways: await gatewayStatus(db, 'tenant', a.user.tenant_id), orders: orders.map((o) => ({ id: o.id, description: o.description, email: o.email, amount: Number(o.amount_paise) / 100, currency: o.currency, gateway: o.gateway, status: o.status, createdAt: o.created_at })) };
+    return { gateways: await gatewayStatus(db, 'tenant', a.user.tenant_id), orders: orders.map((o) => ({ ...orderView(o), refundable: REFUNDABLE.includes(o.status) && o.gateway_owner === `tenant:${a.user.tenant_id}` })) };
+  });
+  app.post('/api/distributor/orders/:oid/refund', { config: { rateLimit: { max: 30, timeWindow: '10 minutes' } } }, async (req) => {
+    const a = await distributor(req);
+    const b = parse(refundBody, req.body);
+    const o = await db.get('SELECT * FROM orders WHERE id = ? AND tenant_id = ?', [P(req).oid, a.user.tenant_id]);
+    if (!o) fail(404, 'Order not found');
+    if (o.gateway_owner !== `tenant:${a.user.tenant_id}`) fail(403, 'This payment went to the platform account. Ask the platform owner to refund it.');
+    return refundOrder(db, o.id, Math.round(b.amount * 100), a.user, b.reason, { endPlan: b.endPlan });
+  });
+
+  // ---- payouts of the commission balance
+  const MIN_PAYOUT_PAISE = 50_000;
+  app.get('/api/distributor/payouts', async (req) => {
+    const a = await distributor(req);
+    const t = await db.get('SELECT wallet_paise FROM tenants WHERE id = ?', [a.user.tenant_id]);
+    const rows = await db.all('SELECT * FROM payouts WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 100', [a.user.tenant_id]);
+    return { balance: Number(t?.wallet_paise ?? 0) / 100, minimum: MIN_PAYOUT_PAISE / 100, items: rows.map((p) => payoutView(p)) };
+  });
+  app.post('/api/distributor/payouts', { config: { rateLimit: { max: 10, timeWindow: '1 hour' } } }, async (req) => {
+    const a = await distributor(req);
+    const b = parse(
+      z.discriminatedUnion('method', [
+        z.object({ method: z.literal('upi'), amount: z.coerce.number().positive().max(10_000_000), upi: z.string().trim().toLowerCase().regex(/^[a-z0-9._-]{2,256}@[a-z][a-z0-9.-]{1,64}$/, 'Enter a UPI ID like name@bank') }),
+        z.object({ method: z.literal('bank'), amount: z.coerce.number().positive().max(10_000_000), accountName: z.string().trim().min(2).max(120), accountNumber: z.string().trim().regex(/^\d{9,18}$/, 'Account numbers have 9 to 18 digits'), ifsc: z.string().trim().toUpperCase().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/, 'Enter an IFSC like HDFC0001234') }),
+      ]),
+      req.body,
+    );
+    const amount = Math.round(b.amount * 100);
+    if (amount < MIN_PAYOUT_PAISE) fail(400, `The smallest payout is ₹${MIN_PAYOUT_PAISE / 100}.`);
+    if (await db.get("SELECT 1 AS x FROM payouts WHERE tenant_id = ? AND status = 'requested'", [a.user.tenant_id])) fail(409, 'You already have a payout request waiting. It will be paid or answered first.');
+    const id = rid('payout');
+    const details = b.method === 'upi' ? { method: 'upi', upi: b.upi } : { method: 'bank', accountName: b.accountName, accountNumber: b.accountNumber, ifsc: b.ifsc };
+    await db.tx(async (t) => {
+      // Held from the balance now, so the same money cannot be requested twice.
+      const r = await t.run('UPDATE tenants SET wallet_paise = wallet_paise - ? WHERE id = ? AND wallet_paise >= ?', [amount, a.user.tenant_id, amount]);
+      if (r.changes !== 1) fail(400, 'That is more than your balance.');
+      await t.run('INSERT INTO payouts (id, tenant_id, amount_paise, method, details_enc, status, requested_by, created_at) VALUES (?,?,?,?,?,?,?,?)', [id, a.user.tenant_id, amount, b.method, encrypt(JSON.stringify(details), `payout:${a.user.tenant_id}`), 'requested', a.user.id, now()]);
+    });
+    await audit(db, { actor: a.user.id, tenant: a.user.tenant_id, action: 'payout.request', target: id, ip: ipOf(req), meta: { amount, method: b.method } });
+    return { ok: true, id };
   });
   gatewayRoute('/api/distributor/payments', distributor, (u) => u.tenant_id);
 }

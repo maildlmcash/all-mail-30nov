@@ -1,9 +1,9 @@
 import type { SiteDoc, Page, Block, BlockStyle, RenderOptions, Ctx, Theme } from './types';
 import { BLOCKS, renderBlocks } from './blocks';
-import { normTheme, buildCss, fontsHref, PREVIEW_CSS, iconSvg } from './theme';
+import { normTheme, buildCss, fontsHref, PREVIEW_CSS, iconSvg, iconTag } from './theme';
 import { metaTags, jsonLd } from './seo';
 import { PLUGIN_MAP } from './plugins';
-import { esc, safeImg, slugify, styleSafe, uid } from './util';
+import { esc, safeImg, safeUrl, slugify, styleSafe, uid } from './util';
 
 const str = (v: unknown, n: number) => (typeof v === 'string' ? v.slice(0, n) : '');
 const oneOf = <T extends string>(v: unknown, list: readonly T[]): T | undefined => (list.includes(v as T) ? (v as T) : undefined);
@@ -102,6 +102,7 @@ export function normSite(input: any): SiteDoc {
       },
       branding: { hideBadge: !!s.branding?.hideBadge },
       seo: { siteTitle: str(s.seo?.siteTitle, 120), defaultDescription: str(s.seo?.defaultDescription, 320), ogImage: str(s.seo?.ogImage, 2000) },
+      actionBar: { enabled: !!s.actionBar?.enabled, bookText: str(s.actionBar?.bookText, 30), bookLink: str(s.actionBar?.bookLink, 300) },
     },
   };
 }
@@ -126,7 +127,13 @@ export function makeCtx(site: SiteDoc, page: Page, theme: Theme, opts: RenderOpt
 export function renderParts(site: SiteDoc, page: Page, opts: RenderOptions) {
   const theme = normTheme(site.theme);
   const ctx = makeCtx(site, page, theme, opts);
-  const body = renderBlocks(page.blocks, ctx);
+  // Landmarks: announcement/menu first, then <main>, then the footer (screen readers and "skip to content" rely on it).
+  const blocks = page.blocks;
+  let a = 0;
+  while (a < blocks.length && (blocks[a].type === 'announcement' || blocks[a].type === 'navbar')) a++;
+  let z = blocks.length;
+  while (z > a && blocks[z - 1].type === 'footer') z--;
+  const body = renderBlocks(blocks.slice(0, a), ctx) + `<main id="main">${renderBlocks(blocks.slice(a, z), ctx)}</main>` + renderBlocks(blocks.slice(z), ctx);
   const custom = site.settings.customCode?.css ? '\n' + styleSafe(site.settings.customCode.css) : '';
   const css = buildCss(theme) + (opts.mode === 'preview' ? PREVIEW_CSS : '') + custom;
   return { css, fontsHref: fontsHref(theme), body, bodyClass: `bs-${theme.buttonStyle}${theme.glass ? ' st-glass' : ''}`, theme };
@@ -141,8 +148,26 @@ export function renderPage(site: SiteDoc, page: Page, opts: RenderOptions): stri
   const fonts = parts.fontsHref
     ? `<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link id="aiw-fonts" rel="stylesheet" href="${esc(parts.fontsHref)}">`
     : '<link id="aiw-fonts" rel="stylesheet" href="data:text/css,">';
+  const abar = publish ? actionBar(site, makeCtx(site, page, parts.theme, opts)) : '';
   const badge = publish && opts.badge && !site.settings.branding?.hideBadge ? `<a class="aiw-badge" href="${esc(opts.badge.url)}" rel="noopener" target="_blank">${esc(opts.badge.text)}</a>` : '';
-  return `<!doctype html><html lang="${esc(site.settings.lang || 'en')}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">${metaTags(site, page, opts.baseUrl)}<meta name="theme-color" content="${parts.theme.colors.primary}"><link rel="icon" href="${esc(fav)}">${fonts}<style id="aiw-css">${parts.css}</style>${publish ? jsonLd(site, page, opts.baseUrl) : ''}${opts.extraHead ?? ''}${publish ? opts.pluginHtml?.head ?? '' : ''}${allowCode ? code.head ?? '' : ''}</head><body class="${parts.bodyClass}"><div id="aiw-root">${parts.body}</div>${badge}${publish ? opts.pluginHtml?.body ?? '' : ''}${allowCode ? code.bodyEnd ?? '' : ''}</body></html>`;
+  return `<!doctype html><html lang="${esc(site.settings.lang || 'en')}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">${metaTags(site, page, opts.baseUrl)}<meta name="theme-color" content="${parts.theme.colors.primary}"><link rel="icon" href="${esc(fav)}">${fonts}<style id="aiw-css">${parts.css}</style>${publish ? jsonLd(site, page, opts.baseUrl) : ''}${opts.extraHead ?? ''}${publish ? opts.pluginHtml?.head ?? '' : ''}${allowCode ? code.head ?? '' : ''}</head><body class="${parts.bodyClass}${abar ? ' has-abar' : ''}">${publish ? '<a class="skip" href="#main">Skip to content</a>' : ''}<div id="aiw-root">${parts.body}</div>${abar}${badge}${publish ? opts.pluginHtml?.body ?? '' : ''}${allowCode ? code.bodyEnd ?? '' : ''}</body></html>`;
+}
+
+/** Phone-only bottom bar with Call, WhatsApp and Book buttons (Settings → Quick action bar). */
+function actionBar(site: SiteDoc, ctx: Ctx): string {
+  const ab = site.settings.actionBar;
+  if (!ab?.enabled) return '';
+  const biz = site.business;
+  const tel = String(biz.phone ?? '').replace(/[^0-9+]/g, '');
+  const wa = String(biz.whatsapp ?? '').replace(/[^0-9]/g, '');
+  const raw = safeUrl(ab.bookLink || '/contact');
+  const bookHref = raw.startsWith('/') && !raw.startsWith('//') ? ctx.href(raw.split('#')[0].replace(/^\/+|\/+$/g, '')) + (raw.includes('#') ? '#' + raw.split('#')[1] : '') : raw;
+  const links = [
+    tel && `<a href="tel:${esc(tel)}">${iconTag('phone')}Call</a>`,
+    wa && `<a href="https://wa.me/${esc(wa)}" rel="noopener" target="_blank">${iconTag('message-circle')}WhatsApp</a>`,
+    ab.bookText && `<a class="pri" href="${esc(bookHref)}">${iconTag('calendar')}${esc(ab.bookText)}</a>`,
+  ].filter(Boolean);
+  return links.length ? `<nav class="abar" aria-label="Quick actions">${links.join('')}</nav>` : '';
 }
 
 export function findPage(site: SiteDoc, path: string): Page | undefined {

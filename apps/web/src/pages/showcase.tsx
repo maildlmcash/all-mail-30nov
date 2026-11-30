@@ -2,6 +2,7 @@
 import { useMemo } from 'react';
 import { renderPage } from '@aiw/renderer';
 import { instantSite } from '@aiw/templates';
+import { withoutScripts } from '../lib/preview';
 
 const SAMPLES: [string, string, string][] = [
   ['Sharma Sweets', 'bakery', 'Indore'],
@@ -21,7 +22,7 @@ export default function Showcase() {
     const [name, industry, city] = SAMPLES[Math.floor(Math.random() * SAMPLES.length)];
     const { site } = instantSite({ name, industry, city, phone: '+91 98765 43210' });
     const page = site.pages[0];
-    return { name, html: renderPage(site, page, { mode: 'publish', baseUrl: 'https://example.com', allowCustomCode: false, badge: null }) };
+    return { name, html: withoutScripts(renderPage(site, page, { mode: 'publish', baseUrl: 'https://example.com', allowCustomCode: false, badge: null, stillEmbeds: true })) };
   }, []);
   return (
     <div className="auth-preview" aria-label={`Example website for ${name}, generated just now`}>

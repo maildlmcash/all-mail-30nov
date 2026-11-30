@@ -7,11 +7,11 @@ import type { SiteDoc } from '@aiw/renderer';
 import { ApiError, get, post, put } from '../lib/api';
 import { navigate, setNavBlocker, useLocation, useTitle } from '../lib/router';
 import { useSession } from '../lib/session';
-import { Button, Callout, Modal, Segmented, Spinner, toast, toastError } from '../ui/kit';
+import { Button, Callout, confirmDialog, Modal, Segmented, Spinner, toast, toastError } from '../ui/kit';
 import type { SiteSummary } from '../pages/home';
 import { Canvas, type CanvasApi } from './Canvas';
 import { AddPanel, DesignPanel, Inspector, LayersPanel, PagesPanel, SettingsPanel } from './panels';
-import { blockOf, duplicateBlock, pageOf, removeBlock, setProp } from './ops';
+import { blockOf, duplicateBlock, moveBlock, pageOf, removeBlock, sampleSections, setProp } from './ops';
 
 type PanelId = 'layers' | 'add' | 'pages' | 'design' | 'settings';
 type SaveState = 'saved' | 'dirty' | 'saving' | 'error' | 'conflict';
@@ -184,6 +184,28 @@ function EditorInner({ initial, reload }: { initial: { site: SiteSummary; draft:
     if (w) w.location.href = `/api/sites/${initial.site.id}/preview?page=${encodeURIComponent(page.slug)}`;
   };
   const publish = async () => {
+    const samples = sampleSections(doc);
+    if (samples.length) {
+      const list = [...new Map(samples.map((x) => [`${x.what}|${x.page}`, x])).values()];
+      const ok = await confirmDialog({
+        title: 'Some sections still have sample content',
+        body: (
+          <>
+            <p style={{ marginTop: 0 }}>These stay hidden on your live site until you replace them with your own and confirm them in the section panel:</p>
+            <ul style={{ margin: '0 0 .75rem', paddingLeft: '1.2rem' }}>
+              {list.slice(0, 12).map((x, i) => (
+                <li key={i}>
+                  {x.what[0].toUpperCase() + x.what.slice(1)} <span className="muted">({x.page})</span>
+                </li>
+              ))}
+            </ul>
+            <p style={{ marginBottom: 0 }}>Everything else will go live now. You can confirm the rest later and publish again.</p>
+          </>
+        ),
+        confirm: 'Publish now',
+      });
+      if (!ok) return;
+    }
     setPublishing(true);
     const ok = await flush();
     if (!ok) {
@@ -388,6 +410,7 @@ function EditorInner({ initial, reload }: { initial: { site: SiteSummary; draft:
             setWelcome(false);
           }}
           onText={(bid, path, text) => change((d) => setProp(d, page.id, bid, path, text))}
+          onMove={(bid, to) => change((d) => moveBlock(d, page.id, bid, to))}
         />
       </main>
 

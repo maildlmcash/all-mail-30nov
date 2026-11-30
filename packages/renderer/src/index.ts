@@ -1,7 +1,9 @@
 export * from './types';
 export * from './util';
-export { BLOCKS, BLOCK_TYPES, newBlock, renderBlocks, resolveImg } from './blocks';
-export { DEFAULT_THEME, normTheme, buildCss, fontsHref, artUri, avatarUri, iconSvg, onColor, contrast, luminance, mix, isHex, darkVariant, PREVIEW_CSS } from './theme';
+export { BLOCKS, BLOCK_TYPES, newBlock, renderBlocks, resolveImg, isSample } from './blocks';
+export { DEFAULT_THEME, normTheme, buildCss, colorVars, fontsHref, artUri, avatarUri, iconSvg, iconTag, motifsFor, ART_STYLES, onColor, contrast, luminance, mix, isHex, isDark, darkVariant, PREVIEW_CSS } from './theme';
+export type { ArtStyle } from './theme';
+export { ICONS, INDUSTRY_MOTIFS } from './motifs';
 export { pageMeta, metaTags, jsonLd, renderSitemap, renderRobots, auditSeo, autoSeo, siteTitle, SCHEMA_TYPES } from './seo';
 export type { SeoCheck } from './seo';
 export { PLUGINS, PLUGIN_MAP, validatePlugin, renderPlugins, buildCsp, NONCE } from './plugins';

@@ -1,6 +1,6 @@
 # ALL IN WEB CREATE
 
-Wix जैसा पूरा website builder platform — **Admin panel, User panel, अलग Distributor (white-label reseller) panel, public API**, 13,82,400 design combinations, visual editor, अपना domain + free SSL, payments, one-click SEO, PWA और Android/iOS app project — सब एक codebase में।
+Wix जैसा पूरा website builder platform — **Admin panel, User panel, अलग Distributor (white-label reseller) panel, public API**, 4,500 ready-made templates (हर business type के 150) + 39 लाख design combinations, visual editor, अपना domain + free SSL, payments, one-click SEO, PWA और Android/iOS app project — सब एक codebase में।
 
 > English summary: a multi-tenant website builder. Customers create a complete business website in seconds, edit it visually, publish it on a free subdomain or their own domain, take payments and collect leads. Resellers run the same platform under their own brand, domain, prices and payment account. Admins control everything, including a tamper-evident security log.
 
@@ -10,12 +10,14 @@ Wix जैसा पूरा website builder platform — **Admin panel, User p
 
 | Panel | मुख्य काम |
 |---|---|
-| **Customer (User)** | Business का नाम + type डालें → पूरा multi-page website सेकंडों में। Visual editor (click/double-click से text edit, sections drag करके reorder, 22 section types, 48 colour palettes, 30 font pairs जिनमें Hindi/Devanagari भी), undo/redo, autosave, versions + restore, publish, अपना domain, leads (CSV), visitors chart, one-click SEO fix, payments (Razorpay / Stripe / UPI QR), PWA install, Play Store/App Store app project, static ZIP export, QR code, API keys, webhooks, 2-step sign-in |
-| **Distributor (white label)** | अपना brand नाम, logo, colours, अपना panel domain (जैसे `panel.agency.in`) — clients को platform का नाम कहीं नहीं दिखता। Clients बनाना/suspend करना/plan देना/password reset, अपने plans और prices, अपना payment gateway, commission wallet, reseller API (`clients:*`) |
-| **Admin** | Users, resellers, सभी websites (suspend/restore), plans, plugins को पूरे platform पर on/off, mobile app build queue, payments + orders, domains (force-verify), tamper-proof security log + integrity check, brand, AI writing settings |
+| **Customer (User)** | Business का नाम + type डालें → पूरा multi-page website सेकंडों में। Visual editor (click/double-click से text edit, sections को सीधे page पर drag करके या arrow keys से reorder, upload से पहले image crop/rotate, बड़ी photos अपने-आप छोटी, photos से GPS/camera details हटाई जाती हैं, 22 section types, 48 colour palettes, 30 font pairs जिनमें Hindi/Devanagari भी), undo/redo, autosave, versions + restore, publish, अपना domain, leads (CSV), visitors chart, one-click SEO fix, payments (Razorpay / Stripe / UPI QR) + refunds, नए lead/booking की email alert, PWA install, Play Store/App Store app project, static ZIP export, QR code, API keys, webhooks, 2-step sign-in |
+| **Distributor (white label)** | अपना brand नाम, logo, colours, अपना panel domain (जैसे `panel.agency.in`) — clients को platform का नाम कहीं नहीं दिखता। Clients बनाना/suspend करना/plan देना/password reset, अपने plans और prices, अपना payment gateway, refunds, commission wallet + payout request (UPI/bank), reseller API (`clients:*`) |
+| **Admin** | Users, resellers, सभी websites (suspend/restore), plans, plugins को पूरे platform पर on/off, mobile app build queue, payments + orders + refunds, reseller payouts (UTR के साथ paid/decline), domains (force-verify), tamper-proof security log + integrity check, brand, AI writing settings, email (SMTP या Resend) — password reset links और lead alerts |
 | **Public API** | REST + OpenAPI 3.1 (`/api/v1/openapi.json`), scoped API keys (IP allowlist, expiry), signed webhooks, 120 req/min per key |
 
-**Templates:** 30 business types × 48 palettes × 30 font pairs × 8 styles × 4 hero layouts = **13,82,400** designs. हर design deterministic ID से बनता है (`bakery.rose.fraunces.pill.centered`), इसलिए लाखों designs के लिए database नहीं चाहिए। "Mixer" में reels lock/shuffle करके design चुनें, या gallery में filter करें।
+**Templates:** 30 business types × 150 = **4,500 ready-made templates** (जैसे `salon-007`), 10 layout families में, हर एक का अपना नाम, रंग, fonts और पूरा लिखा हुआ content (AI नहीं — हाथ से लिखे content banks)। Gallery में business type, colour mood, layout और search से filter करें। "Mixer" में 57 palettes, 30 font pairs, 8 styles और 10 layouts मिलाकर (हर business type के लिए उसके लायक रंग और layouts) कुल **39,39,840** combinations। Law/CA/clinic/dentist templates में Bar Council, ICAI और NMC नियमों के हिसाब से testimonials, ratings और offers नहीं होते। Sample reviews/numbers तब तक live site पर नहीं दिखते जब तक owner उन्हें confirm न करे।
+
+**Verification:** सभी 4,500 templates के हर page की static जाँच (links, SEO, headings, words), हर template का home page Chrome में 390 px और 1280 px पर (overflow, script errors, colour contrast) — 0 issues।
 
 **Responsive:** fluid type (`clamp`), container queries, `dvh`, safe-area insets (notch), foldables, dark mode, reduced-motion, CSS-only mobile menu, WCAG contrast auto-fix। Desktop पर links सामान्य रूप से खुलते हैं, mobile पर tap-friendly बड़े targets और sticky header।
 
@@ -120,7 +122,7 @@ Webhook header: `X-AIW-Signature: t=<unix>,v1=<hex>` जहाँ `v1 = HMAC-SHA
 
 ```
 packages/renderer   Site JSON → HTML (browser editor और server दोनों में वही code), SEO, plugins, PWA, CSP
-packages/templates  13.8 लाख designs का engine, 30 industry content packs (Bar Council/ICAI-safe law/CA templates)
+packages/templates  4,500-template catalogue + 39 लाख combinations का engine, 30 industry content banks (Bar Council/ICAI/NMC-safe law/CA/clinic templates)
 apps/server         Fastify 5 API: auth, sites, publishing, domains, payments, admin, reseller, public API, security
 apps/web            React 19 dashboard: mixer, gallery, visual editor, site settings, account, admin, reseller panels
 tests/              node:test — unit + end-to-end API

@@ -20,7 +20,7 @@ export interface Branding { name: string; logo?: string; primary: string; accent
 export interface Limits { sites: number; pages: number; customDomain: boolean; removeBadge: boolean; customCode: boolean; ecommerce: boolean; mobileApp: boolean; api: boolean; storageMb: number; aiBuilds: number }
 export interface Me {
   id: string; email: string; name: string; role: 'super_admin' | 'admin' | 'distributor' | 'user'; status: string; tenantId: string;
-  planId: string | null; planExpiresAt: string | null; twoFactor: boolean; createdAt: string; lastLoginAt: string | null;
+  planId: string | null; planExpiresAt: string | null; twoFactor: boolean; createdAt: string; lastLoginAt: string | null; notifyLeads?: boolean;
 }
 interface SessionState {
   ready: boolean;
@@ -33,6 +33,8 @@ interface SessionState {
   setupRequired: boolean;
   /** Server runs without a permanent database (demo deployments). */
   ephemeral: boolean;
+  /** "Forgot password" emails can be sent (email is set up on the server). */
+  emailReset: boolean;
   refresh: () => Promise<void>;
   logout: () => Promise<void>;
 }
@@ -54,22 +56,24 @@ function paint(b: Branding) {
 }
 
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const [s, set] = useState<Omit<SessionState, 'refresh' | 'logout'>>({ ready: false, user: null, limits: null, plan: null, tenant: null, branding: DEFAULT_BRAND, isAdmin: false, setupRequired: false, ephemeral: false });
+  const [s, set] = useState<Omit<SessionState, 'refresh' | 'logout'>>({ ready: false, user: null, limits: null, plan: null, tenant: null, branding: DEFAULT_BRAND, isAdmin: false, setupRequired: false, ephemeral: false, emailReset: false });
 
   const refresh = useCallback(async () => {
     try {
       const me = await get('/api/auth/me');
       let setupRequired = false;
       let ephemeral = !!me.ephemeral;
+      let emailReset = false;
       let branding: Branding = me.branding ?? DEFAULT_BRAND;
       if (!me.user) {
         const pb = await get('/api/public/branding');
         branding = pb.branding;
         setupRequired = pb.setupRequired;
         ephemeral = !!pb.ephemeral;
+        emailReset = !!pb.emailReset;
       }
       paint(branding);
-      set({ ready: true, user: me.user, limits: me.limits ?? null, plan: me.plan ?? null, tenant: me.tenant ?? null, branding, isAdmin: !!me.isAdmin, setupRequired, ephemeral });
+      set({ ready: true, user: me.user, limits: me.limits ?? null, plan: me.plan ?? null, tenant: me.tenant ?? null, branding, isAdmin: !!me.isAdmin, setupRequired, ephemeral, emailReset });
     } catch {
       set((p) => ({ ...p, ready: true }));
     }

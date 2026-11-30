@@ -139,6 +139,20 @@ export function StatusBadge({ status }: { status: string }) {
   const [tone, label] = map[status] ?? [undefined, status];
   return <Badge tone={tone}>{label}</Badge>;
 }
+/** Order states read differently from site or domain states ("pending" means waiting for the buyer here). */
+export function OrderStatus({ status }: { status: string }) {
+  const map: Record<string, [any, string]> = {
+    created: ['warn', 'Not paid'], pending: ['warn', 'Awaiting payment'], paid: ['good', 'Paid'], failed: ['bad', 'Failed'],
+    refunded: [undefined, 'Refunded'], partially_refunded: ['accent', 'Partly refunded'],
+  };
+  const [tone, label] = map[status] ?? [undefined, status];
+  return <Badge tone={tone}>{label}</Badge>;
+}
+export function PayoutStatus({ status }: { status: string }) {
+  const map: Record<string, [any, string]> = { requested: ['warn', 'Waiting'], paid: ['good', 'Paid'], rejected: ['bad', 'Not approved'] };
+  const [tone, label] = map[status] ?? [undefined, status];
+  return <Badge tone={tone}>{label}</Badge>;
+}
 
 export function Callout({ tone = 'info', children, title }: { tone?: 'info' | 'warn' | 'bad' | 'good'; children: ReactNode; title?: ReactNode }) {
   const Icon = tone === 'bad' ? XCircle : tone === 'warn' ? AlertTriangle : tone === 'good' ? CheckCircle2 : Info;

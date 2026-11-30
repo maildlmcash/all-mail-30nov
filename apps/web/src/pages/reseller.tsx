@@ -5,7 +5,8 @@ import { del, patch, post, put } from '../lib/api';
 import { Link, navigate, useTitle } from '../lib/router';
 import { useSession } from '../lib/session';
 import { ago, date, dateTime, money, num } from '../lib/format';
-import { Button, Callout, confirmDialog, CopyField, Empty, Loadable, Modal, PageHead, Panel, SelectInput, StatusBadge, TextInput, toast, useAction, useData } from '../ui/kit';
+import { Button, Callout, confirmDialog, CopyField, Empty, Loadable, Modal, OrderStatus, PageHead, Panel, PayoutStatus, Segmented, SelectInput, StatusBadge, TextInput, toast, useAction, useData } from '../ui/kit';
+import { RefundDialog, type RefundableOrder } from '../ui/refund';
 import { BrandForm, PlanManager } from './admin';
 import { GatewayEditor } from './site';
 import type { PlanView } from './account';
@@ -67,6 +68,9 @@ function Overview() {
               </Panel>
               <Panel title="Wallet" sub={`Commission of ${o.tenant.commissionPct}% is added when clients buy plans through the platform’s payment account.`}>
                 <div style={{ fontSize: '1.8rem', fontWeight: 700 }}>{money(o.tenant.wallet)}</div>
+                <p className="small" style={{ margin: '.5rem 0 0' }}>
+                  <Link to="/reseller/payments">Withdraw to your bank or UPI</Link>
+                </p>
               </Panel>
             </div>
           </div>
@@ -314,8 +318,100 @@ function Brand() {
   );
 }
 
+/** Withdraw the commission balance: one request at a time, paid by the platform by bank transfer or UPI. */
+function Payouts() {
+  const state = useData<{ balance: number; minimum: number; items: { id: string; amount: number; method: string; destination: string; status: string; reference: string | null; note: string | null; createdAt: string; decidedAt: string | null }[] }>('/api/distributor/payouts');
+  const [f, setF] = useState({ method: 'upi' as 'upi' | 'bank', amount: '', upi: '', accountName: '', accountNumber: '', ifsc: '' });
+  const { busy, run } = useAction();
+  return (
+    <Panel title="Withdraw your commission" sub="Ask for your balance to be paid out. The platform pays by bank transfer or UPI, usually within a few working days.">
+      <Loadable state={state}>
+        {(p) => {
+          const waiting = p.items.some((x) => x.status === 'requested');
+          return (
+            <div className="stack" style={{ '--gap': '1rem' } as any}>
+              <div>
+                <div className="small muted">Available balance</div>
+                <div style={{ fontSize: '1.8rem', fontWeight: 700 }}>{money(p.balance)}</div>
+              </div>
+              {waiting ? (
+                <Callout>Your request is being handled. You can ask again once it is paid or answered.</Callout>
+              ) : p.balance < p.minimum ? (
+                <p className="small muted" style={{ margin: 0 }}>You can withdraw once your balance reaches {money(p.minimum)}.</p>
+              ) : (
+                <form
+                  className="stack"
+                  style={{ '--gap': '.8rem' } as any}
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const amount = Number(f.amount || p.balance);
+                    const body = f.method === 'upi' ? { method: 'upi', amount, upi: f.upi } : { method: 'bank', amount, accountName: f.accountName, accountNumber: f.accountNumber, ifsc: f.ifsc };
+                    if (await run('payout', () => post('/api/distributor/payouts', body), 'Payout requested')) {
+                      setF({ ...f, amount: '' });
+                      state.reload();
+                    }
+                  }}
+                >
+                  <TextInput label="Amount" type="number" min={p.minimum} max={p.balance} step="1" inputMode="numeric" placeholder={String(Math.floor(p.balance))} value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} help={`Between ${money(p.minimum)} and ${money(p.balance)}. Leave empty for the full balance.`} />
+                  <Segmented label="Pay me by" value={f.method} onChange={(v) => setF({ ...f, method: v })} options={[{ value: 'upi', label: 'UPI' }, { value: 'bank', label: 'Bank transfer' }]} />
+                  {f.method === 'upi' ? (
+                    <TextInput label="UPI ID" placeholder="name@bank" value={f.upi} maxLength={100} autoComplete="off" onChange={(e) => setF({ ...f, upi: e.target.value })} />
+                  ) : (
+                    <>
+                      <TextInput label="Account holder name" value={f.accountName} maxLength={120} autoComplete="off" onChange={(e) => setF({ ...f, accountName: e.target.value })} />
+                      <div className="cols" style={{ '--min': '180px' } as any}>
+                        <TextInput label="Account number" inputMode="numeric" value={f.accountNumber} maxLength={18} autoComplete="off" onChange={(e) => setF({ ...f, accountNumber: e.target.value.replace(/\D/g, '') })} />
+                        <TextInput label="IFSC" value={f.ifsc} maxLength={11} autoComplete="off" onChange={(e) => setF({ ...f, ifsc: e.target.value.toUpperCase() })} />
+                      </div>
+                    </>
+                  )}
+                  <p className="tiny muted" style={{ margin: 0 }}>Payment details are stored encrypted and shown only to the platform owner who pays you.</p>
+                  <div>
+                    <Button type="submit" variant="primary" busy={busy === 'payout'}>
+                      Request payout
+                    </Button>
+                  </div>
+                </form>
+              )}
+              {p.items.length > 0 && (
+                <div className="table-wrap">
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>Requested</th>
+                        <th className="num">Amount</th>
+                        <th>To</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {p.items.map((x) => (
+                        <tr key={x.id}>
+                          <td className="nowrap">{dateTime(x.createdAt)}</td>
+                          <td className="num">{money(x.amount)}</td>
+                          <td className="small">{x.destination}</td>
+                          <td>
+                            <PayoutStatus status={x.status} />
+                            {x.reference && <div className="tiny muted">Ref {x.reference}</div>}
+                            {x.note && <div className="tiny muted">{x.note}</div>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          );
+        }}
+      </Loadable>
+    </Panel>
+  );
+}
+
 function Payments() {
-  const state = useData<{ gateways: any[]; orders: { id: string; description: string; email: string; amount: number; currency: string; gateway: string; status: string; createdAt: string }[] }>('/api/distributor/payments');
+  const state = useData<{ gateways: any[]; orders: (RefundableOrder & { email: string; status: string; createdAt: string; refundable: boolean })[] }>('/api/distributor/payments');
+  const [refund, setRefund] = useState<RefundableOrder | null>(null);
   return (
     <>
       <PageHead title="Payments" sub="Connect your own Razorpay, Stripe or UPI. Your clients pay you directly when they choose a plan." />
@@ -338,6 +434,7 @@ function Payments() {
                         <th>Client</th>
                         <th className="num">Amount</th>
                         <th>Status</th>
+                        <th />
                       </tr>
                     </thead>
                     <tbody>
@@ -346,9 +443,19 @@ function Payments() {
                           <td className="nowrap">{dateTime(o.createdAt)}</td>
                           <td>{o.description}</td>
                           <td className="muted">{o.email}</td>
-                          <td className="num">{money(o.amount, o.currency)}</td>
+                          <td className="num">
+                            {money(o.amount, o.currency)}
+                            {o.refunded > 0 && <div className="tiny muted">−{money(o.refunded, o.currency)} refunded</div>}
+                          </td>
                           <td>
-                            <StatusBadge status={o.status} />
+                            <OrderStatus status={o.status} />
+                          </td>
+                          <td>
+                            {o.refundable && (
+                              <Button size="sm" onClick={() => setRefund({ ...o, kind: 'plan' })}>
+                                Refund
+                              </Button>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -357,6 +464,8 @@ function Payments() {
                 </div>
               )}
             </Panel>
+            <Payouts />
+            {refund && <RefundDialog key={refund.id} order={refund} url={`/api/distributor/orders/${refund.id}/refund`} onClose={() => setRefund(null)} onDone={state.reload} />}
           </div>
         )}
       </Loadable>

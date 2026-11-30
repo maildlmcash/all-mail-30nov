@@ -1,5 +1,5 @@
 import { normSite, slugify, type SiteDoc } from '@aiw/renderer';
-import { buildSite, instantSite, parseTemplateId, recommend, INDUSTRY_MAP, type Mood, type HeroVariant } from '@aiw/templates';
+import { buildSite, instantSite, templateIndustry, INDUSTRY_MAP, type Mood, type HeroVariant } from '@aiw/templates';
 import { RESERVED_SLUGS, siteUrl } from '../config.ts';
 import type { DB } from '../db/index.ts';
 import { json, now } from '../db/index.ts';
@@ -52,7 +52,7 @@ export interface CreateInput {
   slug?: string;
   templateId?: string;
   blank?: boolean;
-  instant?: { industry: string; city?: string; phone?: string; email?: string; whatsapp?: string; mood?: string; style?: string; hero?: string; ai?: boolean; lang?: string; tagline?: string };
+  instant?: { industry: string; city?: string; phone?: string; email?: string; whatsapp?: string; mood?: string; style?: string; hero?: string; layout?: string; ai?: boolean; lang?: string; tagline?: string };
   doc?: unknown;
 }
 
@@ -64,12 +64,14 @@ export async function createSite(db: DB, owner: User, input: CreateInput, actor:
   let doc: SiteDoc;
   let templateId: string | null = null;
   let aiUsed = false;
-  const tref = input.templateId ? parseTemplateId(input.templateId) : null;
+  // Catalogue ids ("salon-007"), mixer ids ("salon.rose.inter.soft.bento") and v0.1 ids all resolve to a business type.
+  const tIndustry = input.templateId ? templateIndustry(input.templateId) : null;
+  if (input.templateId && !tIndustry && !input.instant && !input.doc) fail(400, 'Unknown template. Use an id from GET /api/v1/templates.', 'template');
   if (input.doc) doc = normSite(input.doc);
-  else if (tref) {
-    // A design chosen in the mixer or gallery, filled with the customer's details (and optional AI copy).
+  else if (tIndustry) {
+    // A template chosen in the gallery or mixer, filled with the customer's details (and optional AI copy).
     const i = input.instant;
-    const override = i?.ai ? await aiContent(db, { name, industry: tref.industry, city: i.city, lang: i.lang, tagline: i.tagline }) : null;
+    const override = i?.ai ? await aiContent(db, { name, industry: tIndustry, city: i.city, lang: i.lang, tagline: i.tagline }) : null;
     aiUsed = !!override;
     doc = buildSite(input.templateId!, { name, city: i?.city, phone: i?.phone, email: i?.email, whatsapp: i?.whatsapp, tagline: i?.tagline, lang: i?.lang }, override ?? undefined);
     templateId = input.templateId!;
@@ -77,13 +79,12 @@ export async function createSite(db: DB, owner: User, input: CreateInput, actor:
     const i = input.instant;
     const override = i.ai ? await aiContent(db, { name, industry: i.industry, city: i.city, lang: i.lang, tagline: i.tagline }) : null;
     aiUsed = !!override;
-    const r = instantSite({ name, industry: i.industry, city: i.city, phone: i.phone, email: i.email, whatsapp: i.whatsapp, tagline: i.tagline, lang: i.lang, mood: i.mood as Mood, style: i.style, hero: i.hero as HeroVariant }, override ?? undefined);
+    const r = instantSite({ name, industry: i.industry, city: i.city, phone: i.phone, email: i.email, whatsapp: i.whatsapp, tagline: i.tagline, lang: i.lang, mood: i.mood as Mood, style: i.style, hero: i.hero as HeroVariant, layout: i.layout }, override ?? undefined);
     doc = r.site;
     templateId = r.templateId;
   } else {
-    const t = recommend('consultant', 1)[0];
-    doc = input.blank ? normSite({ name, business: { name }, pages: [{ slug: '', title: 'Home', blocks: [] }] }) : buildSite(t.id, { name });
-    templateId = input.blank ? null : t.id;
+    doc = input.blank ? normSite({ name, business: { name }, pages: [{ slug: '', title: 'Home', blocks: [] }] }) : buildSite('consultant-001', { name });
+    templateId = input.blank ? null : 'consultant-001';
   }
   doc.name = name;
   doc.business.name = doc.business.name && doc.business.name !== 'My site' ? doc.business.name : name;

@@ -8,10 +8,11 @@ import {
   brandingFor, createSession, destroySession, fail, getSetting, hostOf, ipOf, isAdmin, limitsFor, loadAuth, parse, PLATFORM, publicUser, requireUser, setSetting, type User,
 } from '../core.ts';
 import { burnTime, hashPassword, needsRehash, passwordProblem, verifyPassword } from '../security/password.ts';
-import { decrypt, encrypt, rid, safeEqual, sha256 } from '../security/crypto.ts';
+import { decrypt, encrypt, rid, safeEqual, sha256, token } from '../security/crypto.ts';
 import { hashBackupCode, makeBackupCodes, newTotpSecret, otpauthUri, verifyTotp } from '../security/totp.ts';
 import { audit } from '../security/audit.ts';
 import { emit } from '../services/webhooks.ts';
+import { emailReady, getEmailSettings, inBackground, mailHtml, sendMail } from '../services/email.ts';
 
 const email = z.string().trim().toLowerCase().email().max(160);
 
@@ -21,7 +22,61 @@ export default async function authRoutes(app: FastifyInstance, db: DB) {
     const tenantId = hostOf(req).tenantId ?? PLATFORM;
     const b = await brandingFor(db, tenantId);
     const setup = !!(await getSetting(db, 'setup_token', null));
-    return { branding: { name: b.name, logo: b.logo, primary: b.primary, accent: b.accent, supportEmail: b.supportEmail, allowSignup: b.allowSignup !== false }, setupRequired: setup, tenantId, ephemeral: config.ephemeral };
+    return { branding: { name: b.name, logo: b.logo, primary: b.primary, accent: b.accent, supportEmail: b.supportEmail, allowSignup: b.allowSignup !== false }, setupRequired: setup, tenantId, ephemeral: config.ephemeral, emailReset: emailReady(await getEmailSettings(db)) };
+  });
+
+  /**
+   * Forgotten password: always answers the same way (no account enumeration) and does the work after the
+   * response, so timing reveals nothing either. Links are single-use, expire in 30 minutes, and only point at
+   * the platform address or the verified panel domain of the account's own reseller.
+   */
+  app.post('/api/auth/forgot', { config: { rateLimit: { max: 5, timeWindow: '15 minutes' } } }, async (req) => {
+    const b = parse(z.object({ email }), req.body);
+    const ip = ipOf(req);
+    const host = hostOf(req);
+    inBackground(
+      (async () => {
+        const u = await db.get<User>('SELECT * FROM users WHERE email = ?', [b.email]);
+        const hostTenant = host.tenantId ?? PLATFORM;
+        if (!u || u.status !== 'active' || (hostTenant !== PLATFORM && u.tenant_id !== hostTenant)) return;
+        const recent = Number((await db.get('SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ? AND created_at > ?', [u.id, new Date(Date.now() - 3600_000).toISOString()]))?.n ?? 0);
+        if (recent >= 3) return;
+        const tok = token(32);
+        await db.run('INSERT INTO password_resets (id, user_id, token_hash, expires_at, ip, created_at) VALUES (?,?,?,?,?,?)', [rid('pwr'), u.id, sha256(tok), new Date(Date.now() + 30 * 60_000).toISOString(), ip, now()]);
+        const base = hostTenant !== PLATFORM && hostTenant === u.tenant_id ? `${config.https ? 'https' : 'http'}://${host.host}` : config.appUrl;
+        const link = `${base.replace(/\/$/, '')}/reset?token=${encodeURIComponent(tok)}`;
+        const brand = (await brandingFor(db, u.tenant_id)).name;
+        const r = await sendMail(db, {
+          kind: 'password_reset',
+          ref: u.id,
+          to: u.email,
+          fromName: brand,
+          subject: `Reset your ${brand} password`,
+          text: `Hello ${u.name},\n\nSomeone asked to reset the password for your ${brand} account (${u.email}). If it was you, open this link within 30 minutes:\n\n${link}\n\nIf you did not ask, ignore this email. Your password stays the same.`,
+          html: mailHtml({ brand, heading: 'Reset your password', paras: [`Hello ${u.name},`, `Someone asked to reset the password for your ${brand} account (${u.email}). If it was you, use the button within 30 minutes.`], button: { text: 'Choose a new password', url: link }, foot: 'If you did not ask, ignore this email. Your password stays the same.' }),
+        });
+        await audit(db, { actor: u.id, tenant: u.tenant_id, action: 'password.reset_requested', target: u.id, ip, meta: { sent: r.ok } });
+      })(),
+    );
+    return { ok: true };
+  });
+
+  app.post('/api/auth/reset', { config: { rateLimit: { max: 10, timeWindow: '15 minutes' } } }, async (req) => {
+    const b = parse(z.object({ token: z.string().min(20).max(200), password: z.string().max(200) }), req.body);
+    const expired = 'This link has expired or was already used. Ask for a new one.';
+    const row = await db.get('SELECT * FROM password_resets WHERE token_hash = ?', [sha256(b.token)]);
+    if (!row || row.used_at || Date.parse(row.expires_at) < Date.now()) fail(400, expired);
+    const u = await db.get<User>('SELECT * FROM users WHERE id = ?', [row.user_id]);
+    if (!u || u.status !== 'active') fail(400, expired);
+    const pp = passwordProblem(b.password, u!.email);
+    if (pp) fail(400, pp);
+    // Single use, even if two requests race.
+    if ((await db.run('UPDATE password_resets SET used_at = ? WHERE id = ? AND used_at IS NULL', [now(), row.id])).changes !== 1) fail(400, expired);
+    await db.run('UPDATE users SET password_hash = ?, failed_logins = 0, locked_until = NULL WHERE id = ?', [await hashPassword(b.password), u!.id]);
+    await db.run('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL', [now(), u!.id]);
+    await db.run('DELETE FROM sessions WHERE user_id = ?', [u!.id]);
+    await audit(db, { actor: u!.id, tenant: u!.tenant_id, action: 'password.reset', target: u!.id, ip: ipOf(req) });
+    return { ok: true };
   });
 
   /** First-run: create the super admin with the one-time token printed in the server log. */
@@ -205,8 +260,9 @@ export default async function authRoutes(app: FastifyInstance, db: DB) {
 
   app.patch('/api/auth/profile', async (req) => {
     const a = await requireUser(db, req);
-    const b = parse(z.object({ name: z.string().trim().min(2).max(80) }), req.body);
-    await db.run('UPDATE users SET name = ? WHERE id = ?', [b.name, a.user.id]);
+    const b = parse(z.object({ name: z.string().trim().min(2).max(80).optional(), notifyLeads: z.boolean().optional() }), req.body);
+    if (b.name) await db.run('UPDATE users SET name = ? WHERE id = ?', [b.name, a.user.id]);
+    if (b.notifyLeads !== undefined) await db.run('UPDATE users SET notify = ? WHERE id = ?', [JSON.stringify({ ...json<any>(a.user.notify, {}), leads: b.notifyLeads }), a.user.id]);
     return { ok: true };
   });
 }

@@ -6,7 +6,7 @@ import { applyDesign, FONTS, PALETTES, STYLES } from '@aiw/templates';
 import type { Limits } from '../lib/session';
 import { Button, Callout, ColorInput, Field, SelectInput, Switch, TextArea, TextInput } from '../ui/kit';
 import { FieldEditor, ImageInput, type FieldCtx } from './fields';
-import { addBlock, addPage, blockHint, blockName, duplicateBlock, duplicatePage, moveBlock, pageOf, removeBlock, setProp, setStyle, uniqueSlug } from './ops';
+import { addBlock, addPage, blockHint, blockName, duplicateBlock, duplicatePage, moveBlock, pageOf, removeBlock, sampleWhat, setProp, setStyle, uniqueSlug } from './ops';
 
 export type Change = (fn: (d: SiteDoc) => void, key?: string) => void;
 
@@ -58,7 +58,7 @@ export function LayersPanel({ doc, pageId, sel, onSelect, change }: { doc: SiteD
                 <span className="ellipsis" style={{ display: 'block', opacity: hidden ? 0.5 : 1 }}>
                   {blockName(b)}
                 </span>
-                <small className="ellipsis">{blockHint(b) || ' '}</small>
+                <small className="ellipsis">{b.props?.sample === true ? <span className="sample-tag">Sample · hidden on live site</span> : blockHint(b) || ' '}</small>
               </span>
               <span className="acts">
                 <button type="button" className="mini" aria-label="Move up" disabled={i === 0} onClick={(e) => (e.stopPropagation(), change((d) => moveBlock(d, pageId, b.id, i - 1)))}>
@@ -457,6 +457,19 @@ export function SettingsPanel({ doc, change, ctx, limits }: { doc: SiteDoc; chan
       )}
       {tab === 'app' && (
         <div className="pane-body">
+          <Switch
+            checked={!!s.actionBar?.enabled}
+            onChange={(v) => setSet((st) => void (st.actionBar = { enabled: v, bookText: st.actionBar?.bookText || 'Book now', bookLink: st.actionBar?.bookLink || '/contact' }))}
+            label="Quick action bar on phones"
+            help="A bar fixed to the bottom of the screen with Call, WhatsApp and your main button. Uses the phone and WhatsApp numbers from Business details."
+          />
+          {s.actionBar?.enabled && (
+            <>
+              <TextInput label="Main button text" maxLength={30} value={s.actionBar?.bookText ?? ''} placeholder="Book now" onChange={(e) => setSet((st) => void (st.actionBar = { ...(st.actionBar ?? { enabled: true }), bookText: e.target.value }), 'ab.t')} />
+              <TextInput label="Main button link" value={s.actionBar?.bookLink ?? ''} placeholder="/contact" onChange={(e) => setSet((st) => void (st.actionBar = { ...(st.actionBar ?? { enabled: true }), bookLink: e.target.value }), 'ab.l')} />
+            </>
+          )}
+          <hr className="sep" />
           <p className="small muted">Visitors can install your website on their phone’s home screen. It opens full-screen and works offline with a simple fallback page.</p>
           <Switch checked={s.pwa?.enabled !== false} onChange={(v) => setSet((st) => void (st.pwa = { ...(st.pwa ?? { enabled: true }), enabled: v }))} label="Allow installing as an app" />
           <TextInput label="App name" value={s.pwa?.name ?? ''} placeholder={b.name} onChange={(e) => setSet((st) => void (st.pwa = { ...(st.pwa ?? { enabled: true }), name: e.target.value }), 'pwa.n')} />
@@ -535,6 +548,24 @@ export function Inspector({ block, pageId, change, ctx, onClose, onSelect, limit
       </div>
       {tab === 'content' ? (
         <div className="pane-body">
+          {block.props.sample === true && (
+            <Callout tone="warn" title={`Sample ${sampleWhat(block)}`}>
+              <p style={{ margin: '0 0 .6rem' }}>
+                The template filled this section with example {sampleWhat(block)}. It stays hidden on your live site until you replace them with your own and confirm. Never publish reviews or numbers that are not real.
+              </p>
+              <Button size="sm" variant="primary" onClick={() => set('sample', false)}>
+                These are real: show on my live site
+              </Button>
+            </Callout>
+          )}
+          {block.type === 'hero' && block.props.trustSample === true && (block.props.trust ?? []).length > 0 && (
+            <Callout tone="warn" title="Sample numbers under the headline">
+              <p style={{ margin: '0 0 .6rem' }}>The numbers below the buttons are examples. They stay hidden on your live site until you change them to your own and confirm.</p>
+              <Button size="sm" variant="primary" onClick={() => set('trustSample', false)}>
+                These are real: show on my live site
+              </Button>
+            </Callout>
+          )}
           {block.type === 'html' && !limits?.customCode && <Callout tone="warn">HTML sections are published only on paid plans.</Callout>}
           {def.fields.map((f) => (
             <FieldEditor key={f.key} field={f} value={block.props[f.key]} onChange={(v) => set(f.key, v)} ctx={ctx} />

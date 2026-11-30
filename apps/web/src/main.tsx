@@ -10,8 +10,10 @@ import '@fontsource/mukta/devanagari-600.css';
 import './styles/app.css';
 import { App } from './App';
 import { applyThemePref } from './lib/session';
+import { watchTables } from './lib/stacked-tables';
 
 applyThemePref();
+watchTables();
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

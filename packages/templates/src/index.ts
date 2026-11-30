@@ -1,18 +1,29 @@
 import { newBlock, normSite, slugify, hash32, type SiteDoc, type Block, type Business, type Theme } from '@aiw/renderer';
 import { PALETTES, FONTS, STYLES, HEROES, MOODS, type Mood, type HeroVariant } from './design';
 import { INDUSTRIES, INDUSTRY_MAP, GENERIC_STATS, GENERIC_TESTIMONIALS, type Industry, type ContentPack } from './industries';
+import { ARCHETYPES, ARCHETYPE_MAP, PER_INDUSTRY, SAMPLE_NAMES, catalog, catalogTemplate, listCatalog, resolveDesign, designMeta, buildDesigned, mixId, parseMixId, archetypesFor, palettePool, pageTitles, linkFor } from './catalog';
+import { CONTENT } from './content';
+import { fmix } from './hash';
 
 export { PALETTES, FONTS, STYLES, HEROES, MOODS, INDUSTRIES, INDUSTRY_MAP };
 export type { Mood, HeroVariant, Industry, ContentPack };
+export { ARCHETYPES, ARCHETYPE_MAP, PER_INDUSTRY, SAMPLE_NAMES, catalog, catalogTemplate, listCatalog, resolveDesign, designMeta, buildDesigned, mixId, parseMixId, archetypesFor, palettePool, pageTitles, linkFor, CONTENT };
+export type { Archetype, ArchetypeDef, CatalogTemplate, CatalogQuery, DesignSpec, DesignInput, HeroLayout } from './catalog';
+export type { ContentBank } from './content';
 
 const PAL = Object.fromEntries(PALETTES.map((p, i) => [p.id, i]));
 const FON = Object.fromEntries(FONTS.map((f, i) => [f.id, i]));
 const STY = Object.fromEntries(STYLES.map((s, i) => [s.id, i]));
 const IND = Object.fromEntries(INDUSTRIES.map((x, i) => [x.id, i]));
 
-export const COUNTS = { industries: INDUSTRIES.length, palettes: PALETTES.length, fonts: FONTS.length, styles: STYLES.length, heroes: HEROES.length };
-/** 30 x 48 x 30 x 8 x 4 = 1,382,400 distinct template variations. */
-export const TOTAL_TEMPLATES = Object.values(COUNTS).reduce((a, b) => a * b, 1);
+/** Design mixer dimensions: business type × palette × type pair × style × layout family. */
+export const COUNTS = { industries: INDUSTRIES.length, palettes: PALETTES.length, fonts: FONTS.length, styles: STYLES.length, layouts: ARCHETYPES.length };
+/** Every combination the mixer can produce (layouts that need bookings only for businesses that take them). */
+export const TOTAL_TEMPLATES = INDUSTRIES.reduce((n, i) => n + archetypesFor(i.id).length, 0) * PALETTES.length * FONTS.length * STYLES.length;
+/** Named designer templates in the catalogue (150 per business type). */
+export const CATALOG_TOTAL = INDUSTRIES.length * PER_INDUSTRY;
+/** Legacy (v0.1) combination space, still accepted in old template ids. */
+export const LEGACY_COUNTS = { industries: INDUSTRIES.length, palettes: PALETTES.length, fonts: FONTS.length, styles: STYLES.length, heroes: HEROES.length };
 
 export interface TemplateRef { industry: string; palette: string; font: string; style: string; hero: HeroVariant }
 export interface TemplateMeta extends TemplateRef {
@@ -54,15 +65,10 @@ export function templateMeta(r: TemplateRef): TemplateMeta {
 }
 
 const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
-/** murmur3 finaliser: spreads FNV hash bits so nearby seeds give different picks. */
-const fmix = (x: number) => {
-  x ^= x >>> 16; x = Math.imul(x, 0x85ebca6b); x ^= x >>> 13; x = Math.imul(x, 0xc2b2ae35); x ^= x >>> 16;
-  return x >>> 0;
-};
 
 export interface ListQuery { industry?: string; mood?: string; fontKind?: string; style?: string; hero?: string; page?: number; pageSize?: number; seed?: string }
 
-/** Lists the template space without storing it: filters shrink each dimension, a coprime stride spreads results. */
+/** Legacy (v0.1) listing of the old combination space. New screens use listCatalog(). */
 export function listTemplates(q: ListQuery = {}) {
   const inds = q.industry ? INDUSTRIES.filter((i) => i.id === q.industry) : INDUSTRIES;
   const pals = q.mood ? PALETTES.filter((p) => p.mood === q.mood) : PALETTES;
@@ -118,8 +124,19 @@ function themeFor(r: TemplateRef): Theme {
   return { colors: { ...pal.colors }, fonts: { heading: f.heading, body: f.body, hw: f.hw, bw: f.bw, hwt: f.hwt }, ...st.theme, mode: pal.mood === 'dark' ? 'dark' : 'light' };
 }
 
-/** Builds a complete multi-page site from a template id and the customer's business details. */
+/** Builds a complete multi-page site from any template id (catalogue "salon-007", mixer "salon.rose.inter.soft.bento" or a v0.1 id). */
 export function buildSite(tid: string, input: BuildInput, override?: Partial<ContentPack>): SiteDoc {
+  const d = resolveDesign(tid);
+  if (d) return buildDesigned(d, input, override);
+  return buildLegacy(tid, input, override);
+}
+
+/** The id's business type, whichever format it uses. */
+export function templateIndustry(tid: string): string | null {
+  return resolveDesign(tid)?.industry ?? parseTemplateId(tid)?.industry ?? null;
+}
+
+function buildLegacy(tid: string, input: BuildInput, override?: Partial<ContentPack>): SiteDoc {
   const r = parseTemplateId(tid) ?? recommend('consultant', 1)[0];
   const base = INDUSTRY_MAP[r.industry];
   const ind: Industry = { ...base, ...(override ?? {}) } as Industry;
@@ -146,26 +163,27 @@ export function buildSite(tid: string, input: BuildInput, override?: Partial<Con
     secondaryLink: '/' + (ind.extra === 'gallery' && /work|portfolio|weddings|projects/i.test(ind.hero[4]) ? 'gallery' : ind.extra === 'shop' && /shop|bestsellers|arrivals|collection/i.test(ind.hero[4]) ? 'shop' : ind.extra === 'pricing' && /plans|pricing/i.test(ind.hero[4]) ? 'plans' : servicesSlug),
     image: 'art:hero',
     trust: stats.slice(0, 3),
+    trustSample: true,
   });
   const features = newBlock('features', { eyebrow: 'Why us', title: T(ind.featuresTitle ?? `Why choose ${name}`), items: ind.features.map(([icon, title, text]) => ({ icon, title: T(title), text: T(text) })) });
   const aboutShort = newBlock('about', { eyebrow: 'About us', title: T(ind.about[0]), text: T(ind.about[1]), points: ind.about[2].map((t) => ({ text: T(t) })), image: 'art:about', buttonText: 'Read our story', buttonLink: '/about' }, );
   aboutShort.style = { bg: 'surface' };
   const services = newBlock('services', { eyebrow: T(ind.servicesPage), title: ind.id === 'restaurant' || ind.id === 'cafe' ? 'Signature dishes' : `Our ${ind.servicesPage.toLowerCase()}`, items: svcItems });
-  const statsB = newBlock('stats', { items: stats });
+  const statsB = newBlock('stats', { items: stats, sample: true });
   statsB.style = { bg: 'gradient', padY: 'm' };
-  const reviews = testimonials.length ? newBlock('testimonials', { items: testimonials }) : null;
+  const reviews = testimonials.length ? newBlock('testimonials', { items: testimonials, sample: true }) : null;
   const products = ind.products ? newBlock('products', { eyebrow: 'Shop', title: 'Bestsellers', items: ind.products.map(([pn, price, mrp, text, badge], i) => ({ image: `art:p${i}`, name: T(pn), price, mrp, text: T(text), badge, buttonText: 'Buy now' })) }) : null;
   const pricing = ind.pricing ? newBlock('pricing', { eyebrow: 'Plans', title: 'Choose your plan', items: ind.pricing.map(([pn, price, period, feats], i) => ({ name: pn, price, period, features: feats, buttonText: 'Get started', buttonLink: '/contact', featured: i === 1, tag: i === 1 ? 'Most popular' : '' })) }) : null;
   const disclaimer = ind.disclaimer ? newBlock('text', { title: 'Disclaimer', body: T(ind.disclaimer) }) : null;
   if (disclaimer) disclaimer.style = { width: 'narrow', padY: 's' };
   const gallery = newBlock('gallery', { title: 'Gallery', layout: r.style === 'editorial' || r.style === 'glass' ? 'masonry' : 'grid', items: Array.from({ length: 9 }, (_, i) => ({ image: `art:gal${i}`, caption: '' })) });
   const contact = newBlock('contact', { title: 'Get in touch', text: T(`Call, WhatsApp or send a message – the ${name} team will get back to you quickly.`) });
-  const team = newBlock('team', {});
+  const team = newBlock('team', { sample: true });
 
   const page = (slug: string, title: string, blocks: (Block | null)[]) => ({ id: `p_${slug || 'home'}`, slug, title, inNav: true, seo: {}, blocks: blocks.filter(Boolean) as Block[] });
   const pages = [
     page('', 'Home', [nav(), hero, features, aboutShort, services, products, statsB.props.items.length ? statsB : null, reviews, cta(), disclaimer, foot()]),
-    page('about', 'About', [nav(), newBlock('about', { eyebrow: 'About us', title: T(ind.about[0]), text: T(ind.about[1]), points: ind.about[2].map((t) => ({ text: T(t) })), image: 'art:about2' }), stats.length ? newBlock('stats', { items: stats }) : null, ['law', 'ca'].includes(ind.id) ? null : team, cta(), foot()]),
+    page('about', 'About', [nav(), newBlock('about', { eyebrow: 'About us', title: T(ind.about[0]), text: T(ind.about[1]), points: ind.about[2].map((t) => ({ text: T(t) })), image: 'art:about2' }), stats.length ? newBlock('stats', { items: stats, sample: true }) : null, ['law', 'ca'].includes(ind.id) ? null : team, cta(), foot()]),
     page(servicesSlug, ind.servicesPage, [nav(), newBlock('services', { eyebrow: T(ind.servicesPage), title: `Our ${ind.servicesPage.toLowerCase()}`, items: svcItems }), ind.extra === 'pricing' ? null : pricing, faq(), cta(), foot()]),
   ];
   if (ind.extra === 'gallery') pages.push(page('gallery', 'Gallery', [nav(), gallery, cta(), foot()]));
@@ -187,12 +205,33 @@ export interface InstantInput extends BuildInput {
   industry: string;
   mood?: Mood;
   style?: string;
+  /** v0.1 hero names still work: split → Classic, centered → Story, cover → Showcase, minimal → Minimal. */
   hero?: HeroVariant;
+  /** Layout family, e.g. "bento" or "local". */
+  layout?: string;
   fontKind?: string;
 }
+const HERO_TO_LAYOUT: Record<string, string> = { split: 'classic', centered: 'story', cover: 'showcase', minimal: 'minimal' };
 
-/** Instant website: picks a matching design for the business in milliseconds. */
+/** Instant website: picks a designer template that fits the business (and any mood/style/layout asked for). */
 export function instantSite(input: InstantInput, override?: Partial<ContentPack>): { templateId: string; site: SiteDoc } {
+  const ind = INDUSTRY_MAP[input.industry] ?? INDUSTRY_MAP.consultant;
+  const want = input.layout && (ARCHETYPE_MAP as Record<string, unknown>)[input.layout] ? input.layout : input.hero ? HERO_TO_LAYOUT[input.hero] : undefined;
+  let list = catalog().filter((t) => t.industry === ind.id);
+  const narrow = (f: (t: (typeof list)[number]) => boolean) => {
+    const n = list.filter(f);
+    if (n.length) list = n;
+  };
+  if (input.mood && MOODS.includes(input.mood)) narrow((t) => t.mood === input.mood);
+  if (input.style && STY[input.style] !== undefined) narrow((t) => t.style === input.style);
+  if (input.fontKind) narrow((t) => t.fonts.kind === input.fontKind);
+  if (want) narrow((t) => t.archetype === want);
+  const t = list[fmix(hash32(`${input.name}|${ind.id}|${input.city ?? ''}`)) % list.length];
+  return { templateId: t.id, site: buildDesigned(t, input, override) };
+}
+
+/** v0.1 instant generator (kept for reference and old integrations). */
+export function instantSiteLegacy(input: InstantInput, override?: Partial<ContentPack>): { templateId: string; site: SiteDoc } {
   const ind = INDUSTRY_MAP[input.industry] ?? INDUSTRY_MAP.consultant;
   const h = fmix(hash32(`${input.name}|${ind.id}|${input.city ?? ''}`));
   const moodList = input.mood && MOODS.includes(input.mood) ? [input.mood] : ind.moods;
@@ -210,7 +249,7 @@ export function instantSite(input: InstantInput, override?: Partial<ContentPack>
 }
 
 /** Re-theme an existing site with another palette/font/style without touching its content. */
-export function applyDesign(site: SiteDoc, d: { palette?: string; font?: string; style?: string }): SiteDoc {
+export function applyDesign(site: SiteDoc, d: { palette?: string; font?: string; style?: string; art?: string }): SiteDoc {
   const next = structuredClone(site);
   if (d.palette && PAL[d.palette] !== undefined) {
     const p = PALETTES[PAL[d.palette]];
@@ -222,5 +261,6 @@ export function applyDesign(site: SiteDoc, d: { palette?: string; font?: string;
     next.theme.fonts = { heading: f.heading, body: f.body, hw: f.hw, bw: f.bw, hwt: f.hwt };
   }
   if (d.style && STY[d.style] !== undefined) Object.assign(next.theme, STYLES[STY[d.style]].theme);
+  if (d.art && ['blobs', 'mesh', 'arches', 'grid', 'waves', 'geo'].includes(d.art)) next.theme.art = d.art as Theme['art'];
   return normSite(next);
 }

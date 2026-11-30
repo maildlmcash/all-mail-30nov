@@ -95,3 +95,26 @@ export const blockHint = (b: Block) => {
   const t = p.title || p.brand || p.text || p.body || p.items?.[0]?.title || '';
   return String(t).replace(/[#*_`>[\]()]/g, '').slice(0, 48);
 };
+
+/** What a template's sample section contains, in words the owner understands. */
+export const SAMPLE_WHAT: Record<string, string> = {
+  testimonials: 'reviews and rating',
+  stats: 'numbers',
+  team: 'team members',
+  offer: 'offer and coupon code',
+  announcement: 'announcement',
+  hours: 'opening hours',
+  logos: 'client logos',
+};
+export const sampleWhat = (b: Block) => SAMPLE_WHAT[b.type] ?? 'content';
+
+/** Sections (and hero trust numbers) still holding template sample content, page by page. */
+export function sampleSections(doc: SiteDoc): { page: string; what: string }[] {
+  const out: { page: string; what: string }[] = [];
+  for (const p of doc.pages)
+    for (const b of p.blocks) {
+      if (b.props?.sample === true) out.push({ page: p.title, what: sampleWhat(b) });
+      if (b.type === 'hero' && b.props?.trustSample === true && Array.isArray(b.props.trust) && b.props.trust.length) out.push({ page: p.title, what: 'numbers under the headline' });
+    }
+  return out;
+}

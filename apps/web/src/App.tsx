@@ -4,7 +4,7 @@ import { SessionProvider, useSession } from './lib/session';
 import { Shell } from './ui/Shell';
 import { ConfirmHost, Empty, Spinner, Toasts } from './ui/kit';
 import { Home } from './pages/home';
-import { Login, Register, Setup } from './pages/auth';
+import { Forgot, Login, Register, Reset, Setup } from './pages/auth';
 
 const NewSite = lazy(() => import('./pages/new-site').then((m) => ({ default: m.NewSite })));
 const Editor = lazy(() => import('./editor/Editor').then((m) => ({ default: m.Editor })));
@@ -19,6 +19,8 @@ const ROUTES: R[] = [
   { path: '/login', C: Login, public: true },
   { path: '/register', C: Register, public: true },
   { path: '/setup', C: Setup, public: true },
+  { path: '/forgot', C: Forgot, public: true },
+  { path: '/reset', C: Reset, public: true },
   { path: '/', C: Home },
   { path: '/new', C: NewSite },
   { path: '/sites/:id/edit', C: Editor, bare: true },

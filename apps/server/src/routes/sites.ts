@@ -15,7 +15,7 @@ import {
   canAccess, createSite, deleteSite, draftOf, getSiteFor, listSitesFor, publishSite, saveDraft, siteSummary, uniqueSlug, type SiteRow,
 } from '../services/sites.ts';
 import { addDomain, domainView, verifyDomain } from '../services/domains.ts';
-import { gatewayStatus, GATEWAY_MAP, markPaid, setGatewayConfig, type GatewayId } from '../services/payments.ts';
+import { gatewayStatus, GATEWAY_MAP, markPaid, orderView, REFUNDABLE, refundOrder, setGatewayConfig, type GatewayId } from '../services/payments.ts';
 import { APP_ID_RE, capacitorProject } from '../services/mobile.ts';
 import { saveUpload, MAX_UPLOAD, mediaUrl, removeMedia } from '../services/media.ts';
 import { invalidateSite } from '../services/publish.ts';
@@ -70,7 +70,7 @@ export default async function siteRoutes(app: FastifyInstance, db: DB) {
         templateId: z.string().max(120).optional(),
         blank: z.boolean().optional(),
         ownerId: z.string().max(40).optional(),
-        instant: z.object({ industry: z.string().max(40), city: z.string().max(80).optional(), phone: z.string().max(40).optional(), email: z.string().max(160).optional(), whatsapp: z.string().max(40).optional(), mood: z.string().max(20).optional(), style: z.string().max(20).optional(), hero: z.string().max(20).optional(), ai: z.boolean().optional(), lang: z.string().max(5).optional(), tagline: z.string().max(200).optional() }).optional(),
+        instant: z.object({ industry: z.string().max(40), city: z.string().max(80).optional(), phone: z.string().max(40).optional(), email: z.string().max(160).optional(), whatsapp: z.string().max(40).optional(), mood: z.string().max(20).optional(), style: z.string().max(20).optional(), hero: z.string().max(20).optional(), layout: z.string().max(20).optional(), ai: z.boolean().optional(), lang: z.string().max(5).optional(), tagline: z.string().max(200).optional() }).optional(),
       }),
       req.body,
     );
@@ -267,10 +267,11 @@ export default async function siteRoutes(app: FastifyInstance, db: DB) {
       if (/^[=+\-@\t\r]/.test(t)) t = "'" + t;
       return `"${t.replace(/"/g, '""')}"`;
     };
-    const lines = [['date', 'name', 'email', 'phone', 'message', 'page'].map(cell).join(',')];
+    const lines = [['date', 'type', 'name', 'email', 'phone', 'service', 'booking date', 'booking time', 'message', 'page'].map(cell).join(',')];
     for (const r of rows) {
       const d = json<any>(r.data, {});
-      lines.push([r.created_at, d.name, d.email, d.phone, d.message, r.page].map(cell).join(','));
+      const type = d.type === 'booking' ? 'booking' : d.message ? 'message' : 'newsletter';
+      lines.push([r.created_at, type, d.name, d.email, d.phone, d.service, d.date, d.time, d.message, r.page].map(cell).join(','));
     }
     return reply.header('content-type', 'text/csv; charset=utf-8').header('content-disposition', `attachment; filename="${s.slug}-leads.csv"`).send('﻿' + lines.join('\r\n'));
   });
@@ -321,7 +322,16 @@ export default async function siteRoutes(app: FastifyInstance, db: DB) {
     const a = await requireUser(db, req);
     const s = await getSiteFor(db, a.user, P(req).id);
     const rows = await db.all('SELECT * FROM orders WHERE site_id = ? ORDER BY created_at DESC LIMIT 200', [s.id]);
-    return { orders: rows.map((o) => ({ id: o.id, description: o.description, amount: Number(o.amount_paise) / 100, currency: o.currency, gateway: o.gateway, status: o.status, paymentRef: o.payment_ref, createdAt: o.created_at })) };
+    return { orders: rows.map((o) => ({ ...orderView(o), refundable: REFUNDABLE.includes(o.status) && o.gateway_owner === `site:${s.id}` })) };
+  });
+  app.post('/api/sites/:id/orders/:oid/refund', { config: { rateLimit: { max: 20, timeWindow: '10 minutes' } } }, async (req) => {
+    const a = await requireUser(db, req);
+    const s = await getSiteFor(db, a.user, P(req).id);
+    const b = parse(z.object({ amount: z.coerce.number().positive().max(10_000_000), reason: z.string().trim().max(300).default('') }), req.body);
+    const o = await db.get('SELECT * FROM orders WHERE id = ? AND site_id = ?', [P(req).oid, s.id]);
+    if (!o) fail(404, 'Order not found');
+    if (o.gateway_owner !== `site:${s.id}`) fail(403, 'This payment went to another account, so it cannot be refunded from here.');
+    return refundOrder(db, o.id, Math.round(b.amount * 100), a.user, b.reason);
   });
   app.post('/api/sites/:id/orders/:oid/mark-paid', async (req) => {
     const a = await requireUser(db, req);

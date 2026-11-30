@@ -71,12 +71,12 @@ function notFoundPage(doc: SiteDoc): Page {
 }
 
 /** Renders a page. HTML is cached per site version with placeholders; nonce and form token are filled per request. */
-export function renderLive(live: LiveSite, path: string, sentBlockId?: string, base = ''): { status: number; html: string; csp: string } {
+export function renderLive(live: LiveSite, path: string, sentBlockId?: string, base = '', errorBlockId?: string): { status: number; html: string; csp: string } {
   const { row, doc, limits } = live;
   let page = findPage(doc, path);
   const status = page ? 200 : 404;
   if (!page) page = notFoundPage(doc);
-  const key = `${row.id}:${row.published_version}:${base}:${page.slug}:${sentBlockId ?? ''}`;
+  const key = `${row.id}:${row.published_version}:${base}:${page.slug}:${sentBlockId ?? ''}:${errorBlockId ?? ''}`;
   let cached = htmlCache.get(key);
   if (!cached) {
     const plugins = renderPlugins(doc.settings.plugins, live.disabledPlugins);
@@ -90,6 +90,7 @@ export function renderLive(live: LiveSite, path: string, sentBlockId?: string, b
       formAction: `${base}/_aiw/form`,
       formToken: () => FORM_TOKEN,
       sentBlockId,
+      errorBlockId,
       buyHref: limits.ecommerce ? (bid, i) => `${base}/_aiw/buy/${encodeURIComponent(bid)}/${i}` : undefined,
       pluginHtml: plugins,
       // Install-as-app needs the site's own origin; a sandboxed /s/<name> page cannot register a service worker.

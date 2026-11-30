@@ -7,8 +7,11 @@ import { useSession, type Branding } from '../lib/session';
 import { ago, date, dateTime, hostOf, money, num } from '../lib/format';
 import {
   Badge, Button, Callout, ColorInput, confirmDialog, Empty, Loadable, Modal, PageHead, Panel, SelectInput, StatusBadge, Switch, TextInput, toast, useAction, useData,
+  OrderStatus,
+  PayoutStatus,
 } from '../ui/kit';
 import { ColumnChart } from '../ui/chart';
+import { RefundDialog, type RefundableOrder } from '../ui/refund';
 import { GatewayEditor } from './site';
 import { PlanFeatures, type PlanView } from './account';
 import { ImageInput } from '../editor/fields';
@@ -684,8 +687,105 @@ function AppBuilds() {
   );
 }
 
+/** Commission payout requests from resellers: pay them outside the platform, then record the reference here. */
+function Payouts() {
+  const state = useData<{ items: { id: string; tenant: string; amount: number; method: string; destination: string; status: string; reference: string | null; note: string | null; createdAt: string; decidedAt: string | null }[] }>('/api/admin/payouts');
+  const [decide, setDecide] = useState<{ id: string; action: 'paid' | 'rejected'; amount: number; tenant: string; destination: string; reference: string; note: string } | null>(null);
+  const { busy, run } = useAction();
+  return (
+    <Panel title="Reseller payouts" sub="Resellers ask to withdraw their commission. Pay them by bank or UPI, then record the transaction reference." pad={false}>
+      <Loadable state={state}>
+        {(p) =>
+          p.items.length === 0 ? (
+            <Empty title="No payout requests yet" />
+          ) : (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Requested</th>
+                    <th>Reseller</th>
+                    <th className="num">Amount</th>
+                    <th>Pay to</th>
+                    <th>Status</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {p.items.map((x) => (
+                    <tr key={x.id}>
+                      <td className="nowrap">{dateTime(x.createdAt)}</td>
+                      <td>{x.tenant}</td>
+                      <td className="num">{money(x.amount)}</td>
+                      <td className="small">{x.destination}</td>
+                      <td>
+                        <PayoutStatus status={x.status} />
+                        {x.reference && <div className="tiny muted">Ref {x.reference}</div>}
+                      </td>
+                      <td className="nowrap">
+                        {x.status === 'requested' && (
+                          <>
+                            <Button size="sm" variant="primary" onClick={() => setDecide({ id: x.id, action: 'paid', amount: x.amount, tenant: x.tenant, destination: x.destination, reference: '', note: '' })}>
+                              Mark paid
+                            </Button>{' '}
+                            <Button size="sm" onClick={() => setDecide({ id: x.id, action: 'rejected', amount: x.amount, tenant: x.tenant, destination: x.destination, reference: '', note: '' })}>
+                              Decline
+                            </Button>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        }
+      </Loadable>
+      {decide && (
+        <Modal
+          open
+          onClose={() => setDecide(null)}
+          title={decide.action === 'paid' ? `Record payment of ${money(decide.amount)} to ${decide.tenant}` : `Decline ${decide.tenant}’s request`}
+          footer={
+            <>
+              <Button onClick={() => setDecide(null)}>Cancel</Button>
+              <Button
+                variant={decide.action === 'paid' ? 'primary' : 'danger'}
+                busy={busy === 'decide'}
+                disabled={decide.action === 'paid' && !decide.reference.trim()}
+                onClick={async () => {
+                  if (await run('decide', () => post(`/api/admin/payouts/${decide.id}`, { action: decide.action, reference: decide.reference, note: decide.note }), decide.action === 'paid' ? 'Payout recorded' : 'Request declined; the amount is back in their balance')) {
+                    setDecide(null);
+                    state.reload();
+                  }
+                }}
+              >
+                {decide.action === 'paid' ? 'Record payment' : 'Decline request'}
+              </Button>
+            </>
+          }
+        >
+          <div className="stack" style={{ '--gap': '.9rem' } as any}>
+            {decide.action === 'paid' ? (
+              <>
+                <p className="muted" style={{ margin: 0 }}>Send {money(decide.amount)} to {decide.destination} first, then enter the reference from your bank or UPI app.</p>
+                <TextInput label="Transaction reference (UTR)" value={decide.reference} maxLength={120} onChange={(e) => setDecide({ ...decide, reference: e.target.value })} autoFocus />
+              </>
+            ) : (
+              <p className="muted" style={{ margin: 0 }}>The {money(decide.amount)} goes back into the reseller’s balance, so they can ask again.</p>
+            )}
+            <TextInput label="Note for the reseller (optional)" value={decide.note} maxLength={300} onChange={(e) => setDecide({ ...decide, note: e.target.value })} />
+          </div>
+        </Modal>
+      )}
+    </Panel>
+  );
+}
+
 function PlatformPayments() {
-  const state = useData<{ gateways: any[]; orders: { id: string; kind: string; description: string; email: string; amount: number; currency: string; gateway: string; status: string; createdAt: string }[] }>('/api/admin/payments');
+  const state = useData<{ gateways: any[]; orders: (RefundableOrder & { kind: string; email: string; status: string; createdAt: string; refundable: boolean })[] }>('/api/admin/payments');
+  const [refund, setRefund] = useState<RefundableOrder | null>(null);
   return (
     <>
       <PageHead title="Payments" sub="Your payment account for plans bought directly from you. Resellers connect their own." />
@@ -709,6 +809,7 @@ function PlatformPayments() {
                         <th className="num">Amount</th>
                         <th>Gateway</th>
                         <th>Status</th>
+                        <th />
                       </tr>
                     </thead>
                     <tbody>
@@ -719,10 +820,20 @@ function PlatformPayments() {
                             {o.description} <span className="tiny muted">{o.kind === 'plan' ? 'Plan' : 'Shop'}</span>
                           </td>
                           <td className="muted">{o.email}</td>
-                          <td className="num">{money(o.amount, o.currency)}</td>
+                          <td className="num">
+                            {money(o.amount, o.currency)}
+                            {o.refunded > 0 && <div className="tiny muted">−{money(o.refunded, o.currency)} refunded</div>}
+                          </td>
                           <td>{o.gateway}</td>
                           <td>
-                            <StatusBadge status={o.status} />
+                            <OrderStatus status={o.status} />
+                          </td>
+                          <td>
+                            {o.refundable && (
+                              <Button size="sm" onClick={() => setRefund(o)}>
+                                Refund
+                              </Button>
+                            )}
                           </td>
                         </tr>
                       ))}
@@ -731,6 +842,8 @@ function PlatformPayments() {
                 </div>
               )}
             </Panel>
+            <Payouts />
+            {refund && <RefundDialog key={refund.id} order={refund} url={`/api/admin/orders/${refund.id}/refund`} onClose={() => setRefund(null)} onDone={state.reload} />}
           </div>
         )}
       </Loadable>
@@ -905,8 +1018,127 @@ export function BrandForm({ initial, save, reseller }: { initial: Branding & { h
   );
 }
 
+interface EmailCfg { provider: string; fromName: string; fromEmail: string; replyTo: string; smtp: { host: string; port: number; secure: boolean; user: string; hasPass: boolean }; hasResendKey: boolean; ready: boolean }
+
+/** Outgoing email: provider, sender, a test message and the last 100 attempts. */
+function EmailSettings({ cfg, reload }: { cfg: EmailCfg; reload: () => void }) {
+  const [e, setE] = useState({ provider: cfg.provider, fromName: cfg.fromName, fromEmail: cfg.fromEmail, replyTo: cfg.replyTo, host: cfg.smtp.host, port: String(cfg.smtp.port || 587), secure: cfg.smtp.secure, user: cfg.smtp.user, pass: '', resendKey: '' });
+  const [to, setTo] = useState('');
+  const outbox = useData<{ items: { id: string; to: string; subject: string; kind: string; status: string; error: string | null; createdAt: string }[] }>('/api/admin/email/outbox');
+  const { busy, run } = useAction();
+  const KIND: Record<string, string> = { password_reset: 'Password reset', lead: 'Lead alert', test: 'Test' };
+  return (
+    <Panel title="Email" sub="Sends password-reset links and new lead and booking alerts. Passwords and keys are stored encrypted.">
+      <form
+        className="stack"
+        onSubmit={async (ev) => {
+          ev.preventDefault();
+          const body = {
+            email: {
+              provider: e.provider,
+              fromName: e.fromName,
+              fromEmail: e.fromEmail,
+              replyTo: e.replyTo,
+              ...(e.provider === 'smtp' ? { smtp: { host: e.host.trim(), port: Number(e.port) || 587, secure: e.secure, user: e.user, ...(e.pass ? { pass: e.pass } : {}) } } : {}),
+              ...(e.provider === 'resend' && e.resendKey ? { resendKey: e.resendKey } : {}),
+            },
+          };
+          if (await run('email', () => put('/api/admin/settings', body), 'Email settings saved')) {
+            setE({ ...e, pass: '', resendKey: '' });
+            reload();
+          }
+        }}
+      >
+        <div className="row wrap" style={{ '--gap': '.5rem' } as any}>
+          {cfg.ready ? <Badge tone="good">Sending is on</Badge> : <Badge tone="warn">Not set up: forgotten passwords must be reset by an admin</Badge>}
+        </div>
+        <SelectInput label="Send with" value={e.provider} onChange={(x) => setE({ ...e, provider: x.target.value })} options={[{ value: '', label: 'Off' }, { value: 'smtp', label: 'SMTP server (Gmail, Zoho, Amazon SES, Brevo…)' }, { value: 'resend', label: 'Resend' }]} />
+        {e.provider && (
+          <>
+            <div className="cols" style={{ '--min': '200px' } as any}>
+              <TextInput label="Sender name" value={e.fromName} maxLength={80} placeholder="Your brand" onChange={(x) => setE({ ...e, fromName: x.target.value })} />
+              <TextInput label="Send from (email)" type="email" value={e.fromEmail} maxLength={160} placeholder="no-reply@yourdomain.com" required onChange={(x) => setE({ ...e, fromEmail: x.target.value })} help="Use an address on a domain your email service has verified." />
+            </div>
+            <TextInput label="Replies go to (optional)" type="email" value={e.replyTo} maxLength={160} placeholder="support@yourdomain.com" onChange={(x) => setE({ ...e, replyTo: x.target.value })} />
+          </>
+        )}
+        {e.provider === 'smtp' && (
+          <>
+            <div className="cols" style={{ '--min': '160px' } as any}>
+              <TextInput label="SMTP host" value={e.host} maxLength={200} placeholder="smtp.example.com" onChange={(x) => setE({ ...e, host: x.target.value })} />
+              <TextInput label="Port" type="number" min={1} max={65535} value={e.port} onChange={(x) => setE({ ...e, port: x.target.value })} help="587 (STARTTLS) or 465 (SSL)" />
+            </div>
+            <Switch checked={e.secure} onChange={(v) => setE({ ...e, secure: v, port: v && e.port === '587' ? '465' : !v && e.port === '465' ? '587' : e.port })} label="SSL from the start (port 465)" help="Off uses STARTTLS, which is required." />
+            <div className="cols" style={{ '--min': '200px' } as any}>
+              <TextInput label="Username" value={e.user} maxLength={200} autoComplete="off" onChange={(x) => setE({ ...e, user: x.target.value })} />
+              <TextInput label="Password or app password" type="password" value={e.pass} maxLength={300} autoComplete="new-password" placeholder={cfg.smtp.hasPass ? 'Saved. Type to replace.' : ''} onChange={(x) => setE({ ...e, pass: x.target.value })} />
+            </div>
+          </>
+        )}
+        {e.provider === 'resend' && <TextInput label="Resend API key" type="password" value={e.resendKey} maxLength={300} autoComplete="new-password" placeholder={cfg.hasResendKey ? 'Saved. Type to replace.' : 're_…'} onChange={(x) => setE({ ...e, resendKey: x.target.value })} />}
+        <div>
+          <Button type="submit" variant="primary" busy={busy === 'email'}>
+            Save
+          </Button>
+        </div>
+      </form>
+      {cfg.ready && (
+        <form
+          className="row wrap"
+          style={{ '--gap': '.5rem', marginTop: '1.25rem', alignItems: 'flex-end' } as any}
+          onSubmit={async (ev) => {
+            ev.preventDefault();
+            await run('test', () => post('/api/admin/email/test', { to }), `Test email sent to ${to}`);
+            outbox.reload();
+          }}
+        >
+          <TextInput label="Send a test email to" type="email" value={to} maxLength={160} onChange={(x) => setTo(x.target.value)} style={{ minWidth: 240 }} />
+          <Button type="submit" busy={busy === 'test'} disabled={!/\S+@\S+\.\S+/.test(to)}>
+            Send test
+          </Button>
+        </form>
+      )}
+      <h3 className="small" style={{ margin: '1.5rem 0 .5rem', fontWeight: 600 }}>
+        Recent emails
+      </h3>
+      <Loadable state={outbox}>
+        {(o) =>
+          o.items.length ? (
+            <div className="table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>When</th>
+                    <th>To</th>
+                    <th>What</th>
+                    <th>Result</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {o.items.slice(0, 20).map((m) => (
+                    <tr key={m.id}>
+                      <td>{dateTime(m.createdAt)}</td>
+                      <td className="ellipsis" style={{ maxWidth: 220 }}>
+                        {m.to}
+                      </td>
+                      <td>{KIND[m.kind] ?? m.kind}</td>
+                      <td>{m.status === 'sent' ? <Badge tone="good">Sent</Badge> : m.status === 'skipped' ? <Badge tone="warn">Not sent: email is off</Badge> : <span title={m.error ?? ''}><Badge tone="bad">Failed</Badge> <span className="tiny muted">{m.error}</span></span>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="small muted">No emails yet.</p>
+          )
+        }
+      </Loadable>
+    </Panel>
+  );
+}
+
 function PlatformSettings() {
-  const state = useData<{ branding: Branding; ai: { provider: string; model: string; hasKey: boolean }; env: { appUrl: string; sitesDomain: string; https: boolean; testGateway: boolean; database: string } }>('/api/admin/settings');
+  const state = useData<{ branding: Branding; ai: { provider: string; model: string; hasKey: boolean }; email: EmailCfg; env: { appUrl: string; sitesDomain: string; sitesAddress?: string; https: boolean; testGateway: boolean; database: string } }>('/api/admin/settings');
   const [ai, setAi] = useState<{ provider: string; model: string; apiKey: string } | null>(null);
   const { busy, run } = useAction();
   return (
@@ -946,13 +1178,14 @@ function PlatformSettings() {
                     </div>
                   </form>
                 </Panel>
+                <EmailSettings cfg={s.email} reload={state.reload} />
               </div>
               <Panel title="Server">
                 <dl className="kv">
                   <dt>Dashboard</dt>
                   <dd className="ellipsis">{s.env.appUrl}</dd>
                   <dt>Free addresses</dt>
-                  <dd>*.{s.env.sitesDomain}</dd>
+                  <dd className="ellipsis">{s.env.sitesAddress ?? `*.${s.env.sitesDomain}`}</dd>
                   <dt>HTTPS</dt>
                   <dd>{s.env.https ? <Badge tone="good">On</Badge> : <Badge tone="warn">Off</Badge>}</dd>
                   <dt>Database</dt>

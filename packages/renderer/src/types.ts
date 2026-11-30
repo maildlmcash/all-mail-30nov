@@ -29,6 +29,7 @@ export interface Theme {
   mode: 'light' | 'dark' | 'auto';
   anim: 'none' | 'subtle' | 'lively';
   glass?: boolean;
+  art?: 'blobs' | 'mesh' | 'arches' | 'grid' | 'waves' | 'geo'; // generated artwork direction
 }
 
 export type Device = 'mobile' | 'tablet' | 'desktop';
@@ -93,6 +94,7 @@ export interface SiteSettings {
   app?: { androidPackage?: string; androidSha256?: string[]; iosTeamId?: string; iosBundleId?: string; iosAppStoreId?: string };
   branding?: { hideBadge?: boolean };
   seo?: { siteTitle?: string; defaultDescription?: string; ogImage?: string };
+  actionBar?: { enabled: boolean; bookText?: string; bookLink?: string }; // phone-only bottom bar: Call / WhatsApp / Book
 }
 
 export interface SiteDoc {
@@ -110,6 +112,7 @@ export interface RenderOptions {
   formAction?: string;
   formToken?: (blockId: string) => string;
   sentBlockId?: string;
+  errorBlockId?: string; // form that failed validation (shows a hint)
   buyHref?: (blockId: string, index: number) => string;
   pluginHtml?: { head: string; body: string };
   extraHead?: string;
@@ -118,6 +121,8 @@ export interface RenderOptions {
   badge?: { text: string; url: string } | null;
   mediaBase?: string; // used by static export to make /media/ URLs absolute
   turnstileSiteKey?: string;
+  /** Show maps and videos as still pictures (for frames that cannot run scripts: the editor and template previews). */
+  stillEmbeds?: boolean;
 }
 
 export type FieldType =

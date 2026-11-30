@@ -1,22 +1,27 @@
 // Field editors generated from each block's field definitions (text, image, list, link, …).
 import { useRef, useState, type ReactNode } from 'react';
-import { ArrowDown, ArrowUp, Copy, ImagePlus, Images, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, Copy, Crop, ImagePlus, Images, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
 import type { Field, SiteDoc } from '@aiw/renderer';
 import { api, del, errMsg } from '../lib/api';
 import { bytes } from '../lib/format';
 import { Button, Callout, ColorInput, Field as FieldBox, Modal, Spinner, Switch, toast, toastError, useData } from '../ui/kit';
+import { CropDialog, prepareImage } from './crop';
 
 export interface FieldCtx { doc: SiteDoc; siteId: string }
 
 const isImageUrl = (v: string) => /^(https:\/\/|http:\/\/|\/media\/|data:image\/)/.test(v);
 
-export async function uploadImage(file: File, siteId?: string): Promise<string | null> {
-  if (!/^image\/(png|jpe?g|gif|webp|avif)$/.test(file.type)) {
+const IMAGE_TYPE = /^image\/(png|jpe?g|gif|webp|avif)$/;
+
+/** Uploads an image. Unless it was prepared already (cropped), large photos are shrunk first. */
+export async function uploadImage(input: File, siteId?: string, prepared = false): Promise<string | null> {
+  if (!IMAGE_TYPE.test(input.type)) {
     toast('Use a PNG, JPG, GIF, WebP or AVIF image.', 'bad');
     return null;
   }
+  const file = prepared ? input : await prepareImage(input);
   if (file.size > 8 * 1024 * 1024) {
-    toast('That image is larger than 8 MB. Resize it and try again.', 'bad');
+    toast(file.type === 'image/gif' ? 'That GIF is larger than 8 MB. Use a shorter or smaller one.' : 'That image is larger than 8 MB. Resize it and try again.', 'bad');
     return null;
   }
   const fd = new FormData();
@@ -62,7 +67,7 @@ export function MediaLibrary({ open, onClose, onPick, siteId }: { open: boolean;
         >
           {busy ? <Spinner label="Uploading" /> : <Upload />}
           <b>Drop images here or click to upload</b>
-          <span className="small">PNG, JPG, GIF, WebP or AVIF, up to 8 MB each. Files are checked before they are stored.</span>
+          <span className="small">PNG, JPG, GIF, WebP or AVIF. Large photos are made smaller, and location details inside photos are removed.</span>
           <input ref={input} type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/avif" multiple hidden onChange={(e) => upload(e.target.files)} />
         </div>
         {lib.data && (
@@ -107,8 +112,23 @@ export function MediaLibrary({ open, onClose, onPick, siteId }: { open: boolean;
 export function ImageInput({ label, value, onChange, siteId, help }: { label: string; value: string; onChange: (v: string) => void; siteId: string; help?: ReactNode }) {
   const [lib, setLib] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [crop, setCrop] = useState<File | null>(null);
   const file = useRef<HTMLInputElement>(null);
   const v = String(value ?? '');
+  const canCrop = /^(https:\/\/|\/media\/)/.test(v) && !/\.gif(\?|$)/i.test(v);
+  const cropCurrent = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch(v, { mode: 'cors', credentials: 'omit' });
+      const b = await r.blob();
+      if (!r.ok || !IMAGE_TYPE.test(b.type)) throw new Error();
+      setCrop(new File([b], decodeURIComponent(v.split('/').pop()?.split('?')[0] || 'image'), { type: b.type }));
+    } catch {
+      toast('This image is stored on another website, so it cannot be cropped here. Download it, then upload it again.', 'bad');
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <FieldBox label={label} help={help}>
       {(id) => (
@@ -122,6 +142,11 @@ export function ImageInput({ label, value, onChange, siteId, help }: { label: st
               <Button size="sm" icon={<Images />} onClick={() => setLib(true)}>
                 Library
               </Button>
+              {canCrop && (
+                <Button size="sm" variant="ghost" icon={<Crop />} onClick={cropCurrent} disabled={busy}>
+                  Crop
+                </Button>
+              )}
               <Button size="sm" variant="ghost" icon={<Sparkles />} onClick={() => onChange(`art:${Math.random().toString(36).slice(2, 8)}`)} title="A colourful generated artwork in your brand colours">
                 Artwork
               </Button>
@@ -137,6 +162,12 @@ export function ImageInput({ label, value, onChange, siteId, help }: { label: st
               const f = e.target.files?.[0];
               e.target.value = '';
               if (!f) return;
+              if (!IMAGE_TYPE.test(f.type)) {
+                toast('Use a PNG, JPG, GIF, WebP or AVIF image.', 'bad');
+                return;
+              }
+              // GIFs go straight up so their animation is kept; everything else can be cropped first.
+              if (f.type !== 'image/gif') return setCrop(f);
               setBusy(true);
               const url = await uploadImage(f, siteId);
               setBusy(false);
@@ -144,6 +175,19 @@ export function ImageInput({ label, value, onChange, siteId, help }: { label: st
             }}
           />
           <MediaLibrary open={lib} onClose={() => setLib(false)} onPick={onChange} siteId={siteId} />
+          {crop && (
+            <CropDialog
+              file={crop}
+              onCancel={() => setCrop(null)}
+              onDone={async (f) => {
+                const url = await uploadImage(f, siteId, true);
+                if (url) {
+                  onChange(url);
+                  setCrop(null);
+                }
+              }}
+            />
+          )}
         </div>
       )}
     </FieldBox>

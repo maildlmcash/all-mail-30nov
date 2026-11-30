@@ -37,7 +37,7 @@ function AuthLayout({ children }: { children: ReactNode }) {
         </Suspense>
         <div className="auth-facts">
           <span>
-            <b>{num(1382400)}</b> design combinations
+            <b>{num(4500)}</b> ready-made templates
           </span>
           <span>
             <b>30</b> business types
@@ -53,7 +53,7 @@ function AuthLayout({ children }: { children: ReactNode }) {
 const pwHelp = 'At least 10 characters. A short sentence works well.';
 
 export function Login() {
-  const { refresh, branding, setupRequired } = useSession();
+  const { refresh, branding, setupRequired, emailReset } = useSession();
   const { query } = useLocation();
   useTitle('Sign in', branding.name);
   const [email, setEmail] = useState('');
@@ -93,7 +93,7 @@ export function Login() {
               <h1>Sign in</h1>
               <p className="muted">Welcome back. Your websites are waiting.</p>
             </div>
-            {setupRequired && <Callout tone="warn">This platform has no administrator yet. Open the one-time setup link printed in the server log.</Callout>}
+            {setupRequired && <Callout tone="warn">This platform has no administrator yet. Open the one-time setup link — it is printed in the server log, or built from the SETUP_TOKEN set on the server.</Callout>}
             {query.get('reset') && <Callout tone="good">Your password was changed. Sign in with the new one.</Callout>}
             {error && <Callout tone="bad">{error}</Callout>}
             <TextInput label="Email" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />
@@ -101,7 +101,13 @@ export function Login() {
             <Button type="submit" variant="primary" size="lg" busy={busy} block>
               Sign in
             </Button>
-            <p className="small muted">Forgot your password? Ask your account manager or the site administrator to set a new one for you.</p>
+            {emailReset ? (
+              <p className="small">
+                <Link to="/forgot">Forgot your password?</Link>
+              </p>
+            ) : (
+              <p className="small muted">Forgot your password? Ask your account manager or the site administrator to set a new one for you.</p>
+            )}
             {branding.allowSignup !== false && (
               <p className="small">
                 New here? <Link to="/register">Create a free account</Link>
@@ -208,7 +214,7 @@ export function Setup() {
           <h1>Set up your platform</h1>
           <p className="muted">Create the owner account. It controls users, resellers, plans, payments and security.</p>
         </div>
-        {!token && <Callout tone="warn">Open the one-time setup link from the server log. It contains a token this form needs.</Callout>}
+        {!token && <Callout tone="warn">Open the one-time setup link (printed in the server log, or /setup?token= followed by the SETUP_TOKEN set on the server). This form needs the token in that link.</Callout>}
         {error && <Callout tone="bad">{error}</Callout>}
         <TextInput label="Your name" autoComplete="name" required value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} autoFocus />
         <TextInput label="Email" type="email" autoComplete="email" required value={f.email} onChange={(e) => setF({ ...f, email: e.target.value })} />
@@ -216,6 +222,106 @@ export function Setup() {
         <Button type="submit" variant="primary" size="lg" busy={busy} block disabled={!token}>
           Create owner account
         </Button>
+      </form>
+    </AuthLayout>
+  );
+}
+
+export function Forgot() {
+  const { branding, emailReset } = useSession();
+  useTitle('Forgot password', branding.name);
+  const [email, setEmail] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await post('/api/auth/forgot', { email });
+      setSent(true);
+    } catch (err) {
+      setError(errMsg(err));
+    }
+    setBusy(false);
+  };
+  return (
+    <AuthLayout>
+      <form className="auth-form" onSubmit={submit} noValidate>
+        <div className="stack" style={{ '--gap': '.5rem' } as any}>
+          <h1>Reset your password</h1>
+          <p className="muted">Enter the email you sign in with. We will send you a link to choose a new password.</p>
+        </div>
+        {!emailReset ? (
+          <Callout title="Reset by email is not available here">
+            Ask whoever manages your account to set a new password for you{branding.supportEmail ? <> (<a href={`mailto:${branding.supportEmail}`}>{branding.supportEmail}</a>)</> : ''}. They can do it from their dashboard in a minute.
+          </Callout>
+        ) : sent ? (
+          <Callout tone="good" title="Check your email">
+            If an account uses {email}, a reset link is on its way. It works for 30 minutes. Look in your spam folder if you cannot see it.
+          </Callout>
+        ) : (
+          <>
+            {error && <Callout tone="bad">{error}</Callout>}
+            <TextInput label="Email" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} autoFocus />
+            <Button type="submit" variant="primary" size="lg" busy={busy} block disabled={!/\S+@\S+\.\S+/.test(email)}>
+              Send reset link
+            </Button>
+          </>
+        )}
+        <p className="small">
+          <Link to="/login">Back to sign in</Link>
+        </p>
+      </form>
+    </AuthLayout>
+  );
+}
+
+export function Reset() {
+  const { branding } = useSession();
+  const { query } = useLocation();
+  useTitle('Choose a new password', branding.name);
+  const tokenParam = query.get('token') ?? '';
+  const [pw, setPw] = useState('');
+  const [pw2, setPw2] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (pw !== pw2) return setError('The two passwords do not match.');
+    setBusy(true);
+    setError(null);
+    try {
+      await post('/api/auth/reset', { token: tokenParam, password: pw });
+      navigate('/login?reset=1');
+    } catch (err) {
+      setError(errMsg(err));
+      setBusy(false);
+    }
+  };
+  return (
+    <AuthLayout>
+      <form className="auth-form" onSubmit={submit} noValidate>
+        <div className="stack" style={{ '--gap': '.5rem' } as any}>
+          <h1>Choose a new password</h1>
+          <p className="muted">You will be signed out everywhere else once it is saved.</p>
+        </div>
+        {!tokenParam ? (
+          <Callout tone="bad">This link is incomplete. Open the link from the email again, or ask for a new one.</Callout>
+        ) : (
+          <>
+            {error && <Callout tone="bad">{error}</Callout>}
+            <TextInput label="New password" type="password" autoComplete="new-password" required value={pw} help={pwHelp} onChange={(e) => setPw(e.target.value)} autoFocus />
+            <TextInput label="Type it again" type="password" autoComplete="new-password" required value={pw2} onChange={(e) => setPw2(e.target.value)} />
+            <Button type="submit" variant="primary" size="lg" busy={busy} block disabled={pw.length < 10 || !pw2}>
+              Save new password
+            </Button>
+          </>
+        )}
+        <p className="small">
+          <Link to="/forgot">Ask for a new link</Link>
+        </p>
       </form>
     </AuthLayout>
   );
