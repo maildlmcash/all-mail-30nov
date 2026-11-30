@@ -85,7 +85,15 @@ async function openSqlite(file: string): Promise<DB> {
 
 async function openPg(url: string): Promise<DB> {
   const pg = (await import('pg')).default;
-  const pool = new pg.Pool({ connectionString: url, max: Number(process.env.PG_POOL || 10) });
+  // Serverless instances are many and short-lived: keep few connections each and let idle ones go.
+  const pool = new pg.Pool({
+    connectionString: url,
+    max: Number(process.env.PG_POOL || (process.env.VERCEL ? 3 : 10)),
+    idleTimeoutMillis: 20_000,
+    connectionTimeoutMillis: 15_000,
+  });
+  // A dropped idle connection (database restart, auto-suspend, network blip) must not crash the process.
+  pool.on('error', (e) => console.warn('[db] idle connection closed:', e.message));
   const conv = (sql: string) => {
     let i = 0;
     return sql.replace(/\?/g, () => `$${++i}`);
@@ -131,8 +139,21 @@ async function openPg(url: string): Promise<DB> {
 
 export async function openDb(url: string): Promise<DB> {
   const db = url.startsWith('postgres') ? await openPg(url) : await openSqlite(url.replace(/^sqlite:/, ''));
-  await migrate(db);
+  await withBootLock(db, migrate);
   return db;
+}
+
+/**
+ * Runs start-up work (migrations, seeding) one instance at a time. On Postgres many instances can boot
+ * at once (serverless cold starts); a transaction-scoped advisory lock makes the rest wait, then see the
+ * finished result. It works through transaction poolers such as Neon's and PgBouncer.
+ */
+export async function withBootLock<T>(db: DB, fn: (db: DB) => Promise<T>): Promise<T> {
+  if (db.kind !== 'pg') return fn(db);
+  return db.tx(async (t) => {
+    await t.exec('SELECT pg_advisory_xact_lock(727274001)');
+    return fn(t);
+  });
 }
 
 async function migrate(db: DB) {

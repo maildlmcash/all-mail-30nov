@@ -1,5 +1,5 @@
 import { config, siteUrl } from './config.ts';
-import { openDb } from './db/index.ts';
+import { openDb, withBootLock } from './db/index.ts';
 import { buildApp } from './app.ts';
 import { seed } from './seed.ts';
 import { refreshHostMap } from './core.ts';
@@ -11,7 +11,7 @@ process.on('warning', (w) => {
 });
 
 const db = await openDb(config.databaseUrl);
-await seed(db);
+await withBootLock(db, (t) => seed(t));
 await refreshHostMap(db);
 const app = await buildApp(db);
 

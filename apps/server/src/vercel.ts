@@ -3,16 +3,22 @@ import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { FastifyInstance } from 'fastify';
 import { config } from './config.ts';
-import { openDb } from './db/index.ts';
+import { openDb, withBootLock } from './db/index.ts';
 import { buildApp } from './app.ts';
 import { seed } from './seed.ts';
 import { refreshHostMap } from './core.ts';
+
+// node:sqlite (demo storage) prints an ExperimentalWarning on every cold start; keep other warnings.
+process.removeAllListeners('warning');
+process.on('warning', (w) => {
+  if (w.name !== 'ExperimentalWarning') console.warn(w);
+});
 
 let ready: Promise<FastifyInstance> | null = null;
 
 async function init() {
   const db = await openDb(config.databaseUrl);
-  await seed(db);
+  await withBootLock(db, (t) => seed(t));
   await refreshHostMap(db);
   if (config.ephemeral) console.warn('[storage] No DATABASE_URL: using a temporary SQLite file. Data resets when this instance is recycled.');
   let indexHtml: string | null = null;

@@ -65,7 +65,7 @@ Repo में `vercel.json` और `scripts/vercel-build.mjs` हैं: build 
    - `MASTER_KEY` — `openssl rand -base64 32` (ज़रूरी; बाद में कभी न बदलें)
    - `SETUP_TOKEN` — कोई लंबा random text; पहला owner account `https://<project>.vercel.app/setup?token=<SETUP_TOKEN>` से बनता है
    - `TRUST_PROXY=1`, `CNAME_TARGET=cname.vercel-dns.com`, `PUBLIC_IP=76.76.21.21`
-3. **Storage → Create Database → Neon (Postgres)** को project से जोड़ें — `DATABASE_URL` अपने-आप आ जाता है। जब तक database नहीं जुड़ता, app temporary SQLite पर चलता है और dashboard में "Demo storage" दिखता है।
+3. **Storage → Create Database → Neon (Postgres)** को project से जोड़ें — `DATABASE_URL` अपने-आप आ जाता है। जब तक database नहीं जुड़ता, app temporary SQLite पर चलता है और dashboard में "Demo storage" दिखता है (हर instance का data अलग और अस्थायी — सिर्फ़ देखने के लिए)। तुरंत test के लिए [neon.new](https://neon.new) का free database भी चलता है (72 घंटे में claim करना होता है)। Database के पास वाला function region चुनें (जैसे Neon `us-east-2` → Vercel `cle1`, Neon Singapore → `sin1`)।
 4. **Storage → Blob** store जोड़ें — uploaded images वहाँ रहती हैं (`BLOB_READ_WRITE_TOKEN`)।
 
 Vercel पर `SITES_DOMAIN` न रखें तो websites `https://<project>.vercel.app/s/<name>` पर खुलती हैं (wildcard DNS की ज़रूरत नहीं)। ऐसे pages browser sandbox में चलते हैं — उनकी scripts dashboard की cookies नहीं पढ़ सकतीं; इसी वजह से उन पर install-as-app (PWA) बंद रहता है और कुछ embeds (Maps/YouTube) सीमित चल सकते हैं। असली production में अपना `SITES_DOMAIN` (wildcard) लगाएँ। Customer का custom domain Vercel project के Domains में भी जोड़ना होगा।
