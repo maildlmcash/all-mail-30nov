@@ -1,0 +1,13 @@
+{
+  "name": "@aiw/templates",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Template engine: 30 industry designs x 48 palettes x 30 font pairs x 8 styles x 4 hero layouts, plus the instant site generator.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aiw/renderer": "0.1.0"
+  }
+}

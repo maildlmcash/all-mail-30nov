@@ -1,0 +1,27 @@
+{
+  "name": "allinweb",
+  "private": true,
+  "version": "0.1.0",
+  "description": "ALL IN WEB CREATE \u2014 multi-tenant website builder with admin, distributor (white label) and user panels, public API, templates engine, payments, SEO and mobile apps.",
+  "type": "module",
+  "workspaces": [
+    "packages/renderer",
+    "packages/templates",
+    "apps/server",
+    "apps/web"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "npm run build -w @aiw/web && npm run build -w @aiw/server",
+    "start": "node --disable-warning=ExperimentalWarning apps/server/dist/index.js",
+    "test": "node --disable-warning=ExperimentalWarning --import tsx --test tests/unit.test.ts tests/api.test.ts tests/path-mode.test.ts",
+    "typecheck": "tsc -p apps/server/tsconfig.json --noEmit && tsc -p apps/web/tsconfig.json --noEmit",
+    "vercel-build": "node scripts/vercel-build.mjs"
+  },
+  "overrides": {
+    "zod": "^4.6.7"
+  }
+}

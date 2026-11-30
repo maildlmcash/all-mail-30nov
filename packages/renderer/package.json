@@ -1,0 +1,10 @@
+{
+  "name": "@aiw/renderer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isomorphic site renderer: site JSON -> HTML, SEO, plugins, PWA. Used by the editor preview and the publishing server.",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

@@ -1,0 +1,51 @@
+# Caddy in front of the app: automatic HTTPS for the dashboard, every free subdomain and every verified custom domain.
+#
+# DNS you need:
+#   app.allinwebcreate.com   A     <server IP>
+#   *.allinweb.site          A     <server IP>      (free website addresses)
+#   cname.allinweb.site      A     <server IP>      (CNAME target shown to customers)
+#
+# Customer domains get certificates "on demand": Caddy asks the app first and the app only says yes
+# for domains that passed DNS verification, so nobody can make the server request certificates for random names.
+
+{
+	email ops@allinwebcreate.com
+	on_demand_tls {
+		ask http://app:8080/internal/tls-ask
+	}
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+(proxy) {
+	encode zstd gzip
+	reverse_proxy app:8080 {
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
+
+# Dashboard (admin, resellers, customers) and the API
+app.allinwebcreate.com {
+	import proxy
+}
+
+# Free addresses: *.allinweb.site
+# A wildcard certificate needs the DNS challenge. Build Caddy with your DNS provider module
+# (e.g. `xcaddy build --with github.com/caddy-dns/cloudflare`) and set CLOUDFLARE_API_TOKEN.
+*.allinweb.site {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	import proxy
+}
+
+# Everything else: customers' own domains and resellers' panel domains (certificate issued on first visit).
+https:// {
+	tls {
+		on_demand
+	}
+	import proxy
+}
+
+# Plain HTTP is redirected to HTTPS automatically by Caddy.
